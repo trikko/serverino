@@ -47,6 +47,20 @@ static if (serverino.common.Backend == BackendType.EPOLL)
 
 extern(C) long syscall(long number, ...);
 
+// tchar from RFC 9110 §5.6.2: the characters allowed in a header name.
+private bool isTokenChar(char c) @safe @nogc nothrow pure
+{
+   if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
+
+   switch(c)
+   {
+      case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+         return true;
+      default:
+         return false;
+   }
+}
+
 /*
  * The `ProtoRequest` class is a draft of a HTTP request.
  * Full request will be parsed by the assigned worker.
@@ -554,13 +568,9 @@ package class Communicator
 
             if (sent == Socket.ERROR)
             {
-               version(Posix)
-               {
-                  import core.stdc.errno : errno, EINTR;
-                  if (errno == EINTR) goto buffer_again;
-               }
+               if (sktInterrupted) goto buffer_again;
 
-               if(!wouldHaveBlocked)
+               if(!sktWouldBlock)
                {
                   log("Socket Error");
                   reset();
@@ -659,13 +669,9 @@ package class Communicator
          }
          else
          {
-            version(Posix)
-            {
-               import core.stdc.errno : errno, EINTR;
-               if (errno == EINTR) goto again;
-            }
+            if (sktInterrupted) goto again;
 
-            if(!wouldHaveBlocked)
+            if(!sktWouldBlock)
             {
                log("Socket Error");
                reset();
@@ -780,13 +786,9 @@ package class Communicator
          }
          else
          {
-            version(Posix)
-            {
-               import core.stdc.errno : errno, EINTR;
-               if (errno == EINTR) goto again;
-            }
+            if (sktInterrupted) goto again;
 
-            if(!wouldHaveBlocked)
+            if(!sktWouldBlock)
             {
                log("Socket error on write. ", lastSocketError);
                reset();
@@ -879,18 +881,22 @@ package class Communicator
          if (requestToProcess is null) requestToProcess = ProtoRequest.acquire();
          else
          {
+            // Append to the tail: the head may still be waiting for a worker
             ProtoRequest tmp = requestToProcess;
             while(tmp.next !is null)
                tmp = tmp.next;
 
             tmp.next = ProtoRequest.acquire();
-            requestToProcess = tmp.next;
          }
 
          status = State.READING_HEADERS;
       }
 
+      // The request being read is always the last one in the queue.
+      // The ones before it are complete and waiting for a worker.
       ProtoRequest request = requestToProcess;
+      while(request.next !is null)
+         request = request.next;
 
       char[DEFAULT_BUFFER_SIZE] buffer = void;
       ptrdiff_t bytesRead = 0;
@@ -1007,7 +1013,7 @@ package class Communicator
                      return;
                   }
 
-                  if (request.uri[0] != '/')
+                  if (request.uri.length == 0 || request.uri[0] != '/')
                   {
                      request.isValid = false;
                      sktSend("HTTP/1.0 400 Bad Request\r\n\r\n");
@@ -1018,6 +1024,9 @@ package class Communicator
 
                   static DataBuffer!char hdrs = DataBuffer!char(MAX_HEADERS_SIZE+2);
                   hdrs.clear();
+
+                  bool contentLengthSeen = false;
+                  bool transferEncodingSeen = false;
 
                   // Parse headers for 100-continue, content-length and connection
                   foreach(ref char[] row; request.data[firstLine+2..$].newlineSplitter)
@@ -1036,10 +1045,10 @@ package class Communicator
                      char[] key = cast(char[])row[0..headerColon].strip!(x =>x==' ' || x=='\t');
                      char[] value = cast(char[])row[headerColon+1..$].strip!(x =>x==' '|| x=='\t');
 
-                     // Fast way to lowercase the key. Check if it is ASCII only.
+                     // Fast way to lowercase the key. Header names must be tokens (RFC 9110 §5.6.2).
                      foreach(ref k; key)
                      {
-                        if (k >= 0x7F)
+                        if (!isTokenChar(k))
                         {
                            request.isValid = false;
                            break;
@@ -1048,16 +1057,17 @@ package class Communicator
                         k |= 32;
                      }
 
+                     // Values: visible ASCII, space and tab only. No CR, LF, NUL or other controls.
                      foreach(ref k; value)
                      {
-                        if (k >= 0x7F)
+                        if (k >= 0x7F || (k < 0x20 && k != '\t'))
                         {
                            request.isValid = false;
                            break;
                         }
                      }
 
-                     if (key.length == 0)
+                     if (key.length == 0 || !request.isValid)
                      {
                         request.isValid = false;
                         break;
@@ -1079,6 +1089,7 @@ package class Communicator
                         else if (value.indexOf("upgrade", CaseSensitive.no) >= 0) request.connection = ProtoRequest.Connection.Upgrade;
                         else request.connection = ProtoRequest.connection.Unknown;
                      }
+                     else if (key == "transfer-encoding") transferEncodingSeen = true;
                      else
                      {
                         if (key == "content-length")
@@ -1089,7 +1100,7 @@ package class Communicator
                               break;
                            }
 
-                           request.contentLength = 0;
+                           size_t parsedLength = 0;
                            foreach (c; value)
                            {
                               if (c < '0' || c > '9')
@@ -1098,14 +1109,24 @@ package class Communicator
                                  break;
                               }
 
-                              if (request.contentLength > (size_t.max - (c - '0')) / 10)
+                              if (parsedLength > (size_t.max - (c - '0')) / 10)
                               {
                                  request.isValid = false;
                                  break;
                               }
 
-                              request.contentLength = request.contentLength * 10 + (c - '0');
+                              parsedLength = parsedLength * 10 + (c - '0');
                            }
+
+                           // Repeated content-length headers must agree (RFC 9112 §6.3)
+                           if (contentLengthSeen && parsedLength != request.contentLength)
+                           {
+                              request.isValid = false;
+                              break;
+                           }
+
+                           contentLengthSeen = true;
+                           request.contentLength = parsedLength;
                         }
                      }
 
@@ -1121,7 +1142,14 @@ package class Communicator
                   string ra = string.init;
                   if(config.withRemoteIp)
                   {
-                     ra = "x-remote-ip:" ~ clientSkt.remoteAddress().toAddrString() ~ "\r\n";
+                     // The client may already be gone (ENOTCONN): that must not take down the daemon
+                     try ra = "x-remote-ip:" ~ clientSkt.remoteAddress().toAddrString() ~ "\r\n";
+                     catch (Exception e)
+                     {
+                        reset();
+                        return;
+                     }
+
                      request.data.length += ra.length;
                      request.data[firstLine+2..firstLine+2+ra.length] = ra;
                   }
@@ -1132,6 +1160,16 @@ package class Communicator
                   {
                      sktSend("HTTP/1.0 400 Bad Request\r\n\r\n");
                      debug warning("Bad Request. Malformed request.");
+                     reset();
+                     return;
+                  }
+
+                  // Chunked (or any other) transfer coding is not supported: reject it instead of
+                  // parsing the body as the next pipelined request (request smuggling).
+                  if (transferEncodingSeen)
+                  {
+                     sktSend("HTTP/1.0 501 Not Implemented\r\n\r\n");
+                     debug warning("Transfer-Encoding not supported.");
                      reset();
                      return;
                   }
@@ -1148,7 +1186,8 @@ package class Communicator
                   // If the request has a body, we need to read it
                   if (request.contentLength != 0)
                   {
-                     if (request.headersLength + request.contentLength  > config.maxRequestSize)
+                     // Written this way to avoid overflowing with a huge content-length
+                     if (request.headersLength > config.maxRequestSize || request.contentLength > config.maxRequestSize - request.headersLength)
                      {
                         sktSend("HTTP/1.0 413 Request Entity Too Large\r\n\r\n");
                         reset();
@@ -1242,13 +1281,9 @@ package class Communicator
       }
       else
       {
-         version(Posix)
-         {
-            import core.stdc.errno : errno, EINTR;
-            if (errno == EINTR) goto again;
-         }
+         if (sktInterrupted) goto again;
 
-         if(!wouldHaveBlocked)
+         if(!sktWouldBlock)
          {
             status = State.READY;
 
@@ -1321,6 +1356,39 @@ package class Communicator
    {
       version(serverino_enable_https) if (tlsStream !is null) return tlsStream.write(cast(const(ubyte)[])buffer);
       return clientSkt.send(buffer);
+   }
+
+   // Http timeout: tell the client (through TLS, if any) and drop the connection.
+   package void closeOnTimeout()
+   {
+      if (requestDataReceived && status != State.HANDSHAKING)
+      {
+         debug warning("Connection closed. [REASON: http timeout]");
+         sktSend("HTTP/1.0 408 Request Timeout\r\n\r\n");
+      }
+
+      reset();
+   }
+
+   // Did the last sktSend()/sktReceive() fail just because it would have blocked?
+   // On TLS errno means nothing: ask the stream.
+   private bool sktWouldBlock()
+   {
+      version(serverino_enable_https) if (tlsStream !is null) return tlsStream.wouldBlock;
+      return wouldHaveBlocked;
+   }
+
+   // Was the last plain sktSend()/sktReceive() interrupted by a signal? (never on TLS: errno is stale there)
+   private bool sktInterrupted()
+   {
+      version(serverino_enable_https) if (tlsStream !is null) return false;
+
+      version(Posix)
+      {
+         import core.stdc.errno : errno, EINTR;
+         return errno == EINTR;
+      }
+      else return false;
    }
 
    pragma(inline, true)

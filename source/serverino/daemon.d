@@ -431,7 +431,8 @@ package class WorkerInfo
       (cast(ubyte*)&wp)[0..WorkerPayload.sizeof] = payload[0..WorkerPayload.sizeof];
       auto data = cast(char[])payload[WorkerPayload.sizeof..$];
 
-      if (wp.flags & WorkerPayload.Flags.DAEMON_SHUTDOWN) Daemon.shutdown();
+      // Only flag it: we are on the event loop thread, waiting here would deadlock.
+      if (wp.flags & WorkerPayload.Flags.DAEMON_SHUTDOWN) Daemon.exitRequested = true;
       else if (wp.flags & WorkerPayload.Flags.DAEMON_SUSPEND) Daemon.suspend();
 
       version(serverino_disable_websockets)
@@ -765,6 +766,12 @@ static:
    void shutdown() {
       exitRequested = true;
 
+      // Called from a worker (another process) or from the daemon's own event loop:
+      // just flag it, there's nothing to wait for (or waiting would deadlock).
+      if (Daemon.threadGroup is null) return;
+
+      if (insideEventLoop) return;
+
       // Wait until all daemon event loops finished (prevents tear-down races)
       while(isDaemonRunning)
          Thread.yield();
@@ -824,6 +831,8 @@ package:
       immutable daemonPid = thisProcessID.to!string;
 
       isDaemonRunning = true;
+      insideEventLoop = true;
+      scope(exit) insideEventLoop = false;
       immutable argsBkp = Base64.encode(Runtime.args.join("\0").representation);
 
       environment["SERVERINO_COMPONENT"] = "D";
@@ -1299,6 +1308,7 @@ package:
                      appliedCertificatesGeneration = generation;
 
                      TlsContext[string] rebuilt;
+                     bool anyReloaded = false;
 
                      foreach(ref listener; threadListeners)
                      {
@@ -1316,15 +1326,20 @@ package:
                               // Never leave a https listener without certificates: keep the old ones.
                               error("TLS reload failed for ", listener.address.toString, ". Keeping the previous certificates.");
                               ctx.retire();
+
+                              // The old context is still in use by this listener: keep it alive
+                              // (and tracked), or it would be retired and freed below.
+                              if (listener.tlsContext !is null) rebuilt[key] = listener.tlsContext;
                               continue;
                            }
 
                            rebuilt[key] = ctx;
                            listener.tlsContext = ctx;
+                           anyReloaded = true;
                         }
                      }
 
-                     if (rebuilt.length > 0)
+                     if (anyReloaded)
                      {
                         // Retire the contexts nobody uses anymore. They are freed as soon
                         // as the last connection built on them is gone.
@@ -1372,24 +1387,21 @@ package:
                }
 
                // Check various timeouts.
-               for(auto communicator = Communicator.alives; communicator !is null; communicator = communicator.next )
+               // reset() moves the communicator to the deads list (and changes its .next): read it first.
+               for(Communicator communicator = Communicator.alives, nextCommunicator; communicator !is null; communicator = nextCommunicator)
                {
+                  nextCommunicator = communicator.next;
+
                   // Keep-alive timeout hit.
                   if (communicator.status == Communicator.State.KEEP_ALIVE && communicator.worker is null && communicator.lastRequest != CoarseTime.zero && now - communicator.lastRequest > config.keepAliveTimeout)
                      communicator.reset();
 
                   // Http timeout hit.
-                  else if (communicator.status == Communicator.State.PAIRED || communicator.status == Communicator.State.READING_BODY || communicator.status == Communicator.State.READING_HEADERS )
+                  // A stuck TLS handshake must time out too, or it holds a fd forever.
+                  else if (communicator.status == Communicator.State.PAIRED || communicator.status == Communicator.State.READING_BODY || communicator.status == Communicator.State.READING_HEADERS || communicator.status == Communicator.State.HANDSHAKING)
                   {
                      if (communicator.lastRecv != CoarseTime.zero && now - communicator.lastRecv > config.maxHttpWaiting)
-                     {
-                        if (communicator.requestDataReceived)
-                        {
-                           debug warning("Connection closed. [REASON: http timeout]");
-                           communicator.clientSkt.send("HTTP/1.0 408 Request Timeout\r\n\r\n");
-                        }
-                        communicator.reset();
-                     }
+                        communicator.closeOnTimeout();
                   }
                }
 
@@ -1842,6 +1854,7 @@ package:
       static shared bool isDaemonRunning = false;
 
       static shared ThreadGroup threadGroup = null;
+      static bool insideEventLoop = false; // thread-local: true on the thread running the event loop
 
       static shared int[] childDaemonPids;
       static bool multiProcessStarted = false;

@@ -132,6 +132,10 @@ package class TlsContext
                 continue;
             }
 
+            // write() may be retried from a different buffer (the communicator copies the
+            // pending data into its own send buffer after WANT_WRITE) and may be partial.
+            SSL_CTX_ctrl(ctx, D_SSL_CTRL_MODE, D_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | D_SSL_MODE_ENABLE_PARTIAL_WRITE, null);
+
             invalid--;
             valid++;
             if (default_ctx is null) default_ctx = ctx;
@@ -246,6 +250,9 @@ package class TlsStream
     {
         if (handshakeComplete) return 0;
         
+        // The error queue is per thread: clear what other connections left there,
+        // or SSL_get_error() could report it as an error of this one.
+        ERR_clear_error();
         int ret = SSL_accept(ssl);
         if (ret == 1)
         {
@@ -280,6 +287,7 @@ package class TlsStream
     {
         import std.socket : Socket;
         _wouldBlock = false;
+        ERR_clear_error();
         int ret = SSL_read(ssl, buffer.ptr, cast(int)buffer.length);
         if (ret > 0) return cast(ptrdiff_t)ret;
         
@@ -297,6 +305,7 @@ package class TlsStream
     {
         import std.socket : Socket;
         _wouldBlock = false;
+        ERR_clear_error();
         int ret = SSL_write(ssl, buffer.ptr, cast(int)buffer.length);
         if (ret > 0) return cast(ptrdiff_t)ret;
         
@@ -318,6 +327,7 @@ package class TlsStream
 
     void close()
     {
+        ERR_clear_error();
         SSL_shutdown(ssl);
     }
 }

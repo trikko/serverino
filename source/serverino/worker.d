@@ -34,6 +34,15 @@ import std.stdio : FILE;
 import std.socket : Socket, AddressFamily, SocketType, SocketOption, SocketOptionLevel, SocketShutdown, wouldHaveBlocked;
 import std.datetime : seconds;
 import std.string : toStringz, indexOf, strip, toLower;
+
+version(Posix)
+{
+   import core.sys.posix.sys.types : gid_t;
+
+   // Not in druntime's POSIX bindings (setgroups isn't POSIX)
+   version(linux) private extern(C) int setgroups(size_t size, const(gid_t)* list) nothrow @nogc;
+   else private extern(C) int setgroups(int size, const(gid_t)* list) nothrow @nogc;
+}
 import std.algorithm : splitter, startsWith, map;
 import std.range : assumeSorted;
 import std.format : format;
@@ -158,18 +167,54 @@ struct Worker
          import core.sys.posix.unistd;
          import core.stdc.string : strlen;
 
+         // Resolve everything first: the lookups may need privileges we're about to drop.
+         bool changeGroup = false;
+         bool changeUser = false;
+         gid_t newGid;
+         uid_t newUid;
+
          if (config.group.length > 0)
          {
             auto gi = getgrnam(config.group.toStringz);
-            if (gi !is null) setgid(gi.gr_gid);
-            else fatal("Can't find group ", config.group);
+            if (gi is null) fatal("Can't find group ", config.group);
+            newGid = gi.gr_gid;
+            changeGroup = true;
          }
 
          if (config.user.length > 0)
          {
-            auto ui = getpwnam(config.user.toStringz);
-            if (ui !is null) setuid(ui.pw_uid);
-            else fatal("Can't find user ", config.user);
+            auto pw = getpwnam(config.user.toStringz);
+            if (pw is null) fatal("Can't find user ", config.user);
+            newUid = pw.pw_uid;
+            changeUser = true;
+
+            // No group given: use the user's primary group, not the one of the daemon (root?)
+            if (!changeGroup)
+            {
+               newGid = pw.pw_gid;
+               changeGroup = true;
+            }
+         }
+
+         // Order matters: supplementary groups and gid can't be changed after setuid().
+         if (changeGroup)
+         {
+            // Drop the supplementary groups inherited from the daemon (e.g. root's gid 0).
+            if (geteuid() == 0 && setgroups(1, &newGid) != 0)
+               fatal("Can't drop supplementary groups (setgroups failed)");
+
+            if (setgid(newGid) != 0)
+               fatal("Can't switch to group ", newGid, " (setgid failed)");
+         }
+
+         if (changeUser)
+         {
+            if (setuid(newUid) != 0)
+               fatal("Can't switch to user ", config.user, " (setuid failed)");
+
+            // If we were root, getting it back must be impossible now.
+            if (newUid != 0 && setuid(0) == 0)
+               fatal("Privileges were not dropped: setuid(0) still works");
          }
 
          auto ui = getpwuid(getuid());
