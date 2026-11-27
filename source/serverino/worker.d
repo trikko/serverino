@@ -671,7 +671,6 @@ struct Worker
                   size_t tries   = 0;
 
                   Socket s = new Socket(AddressFamily.UNIX, SocketType.STREAM);
-                  scope(exit) s.close();
 
                   // Wait for the process to start
                   while(true)

@@ -127,14 +127,22 @@ struct WebSocketWorker
       // Wait for the connection check
       // Just to be sure that we are ready to accept the connection
       listener.listen(5);
-      auto dummySkt = listener.accept();
+
+      // The canary only tells the worker we're ready: it may already be closed on the other
+      // side, and on macOS accept() then fails (setsockopt on a dead socket). That's fine.
+      Socket dummySkt = null;
+      try dummySkt = listener.accept();
+      catch (Exception e) { }
 
       // Wait for the daemon connection
       channel = listener.accept();
 
       // We don't need this canary connection
-      dummySkt.shutdown(SocketShutdown.BOTH);
-      dummySkt.close();
+      if (dummySkt !is null)
+      {
+         dummySkt.shutdown(SocketShutdown.BOTH);
+         dummySkt.close();
+      }
 
       // Nobody else will connect: on Linux the address is abstract, elsewhere it's a file to remove.
       listener.close();
