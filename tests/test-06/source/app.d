@@ -53,6 +53,9 @@ ServerinoConfig conf()
       .create()
       .addListener("127.0.0.1", PORT)
       .setMaxOpenFiles(MAX_OPEN_FILES)
+      // Opening the flood takes a while where connect() blocks on a full backlog (macOS):
+      // the first connection must not hit the http timeout in the meantime.
+      .setHttpTimeout(60.seconds)
       .setWorkers(2);
 }
 
