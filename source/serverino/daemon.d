@@ -131,6 +131,16 @@ package class WorkerInfo
       Socket accepted = s.accept();
       s.close();
 
+      // Outside Linux the address is a real file: it's not needed once the worker is connected.
+      version(linux) { }
+      else
+      {
+         import std.file : remove, tempDir;
+         import std.path : buildPath;
+         try remove(buildPath(tempDir, uuid));
+         catch (Exception e) { }
+      }
+
       this.pi = new ProcessInfo(pipes.pid.processID);
       this.unixSocket = accepted;
       this.unixSocketHandle = accepted.handle;
@@ -597,7 +607,7 @@ package class WorkerInfo
          {
             import core.sys.linux.sys.prctl : prctl, PR_SET_PDEATHSIG;
             import core.sys.posix.signal : SIGTERM, SIGINT;
-            auto rc = prctl(PR_SET_PDEATHSIG, SIGTERM | SIGINT, 0, 0, 0);
+            auto rc = prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
             assert(rc == 0, "prctl(PR_SET_PDEATHSIG) failed");
          }
       }
@@ -874,6 +884,7 @@ package:
             workerEnvironment["SERVERINO_WORKER_CONFIG_GROUP"] = workerConfig.group;
             workerEnvironment["SERVERINO_WORKER_CONFIG_ENABLE_SERVER_SIGNATURE"] = workerConfig.serverSignature?"1":"0";
             workerEnvironment["SERVERINO_WORKER_CONFIG_LOG_LEVEL"] = config.logLevel.to!string;
+            workerEnvironment["SERVERINO_WORKER_CONFIG_OVERRIDE_LOGGER"] = config.overrideLogger ? "1" : "0";
          }
       }
 
@@ -929,6 +940,13 @@ package:
       if (!isMainThread)
       {
          (cast(ThreadGroup)Daemon.threadGroup).add(Thread.getThis());
+
+         // These need the daemon to own the process: say so instead of silently ignoring them.
+         if (config.autoReload)
+            warning("enableWorkersAutoReload() is ignored when serverino runs in a background thread (ServerinoBackground).");
+
+         if (config.daemonInstances > 1)
+            warning("setDaemonInstances(", config.daemonInstances, ") is ignored when serverino runs in a background thread (ServerinoBackground): using 1.");
       }
 
       setOpenFilesLimit(config);
@@ -1186,21 +1204,34 @@ package:
             break;
          }
       }
+      bool firstStart = true;
+
       startAgain:
 
       WorkerInfo.backlogDepth = config.workerBacklog;
 
       // Create all workers and start the ones that are required.
-      foreach(i; 0..config.maxWorkers)
+      // After a resume they already exist: restart the static ones, don't add more.
+      if (firstStart)
       {
-         auto worker = new WorkerInfo();
+         foreach(i; 0..config.maxWorkers)
+         {
+            auto worker = new WorkerInfo();
 
-         if (i < config.minWorkers)
-            worker.reinit(WorkerInfo.Type.STATIC);
+            if (i < config.minWorkers)
+               worker.reinit(WorkerInfo.Type.STATIC);
+         }
+
+         foreach(idx; 0..512)
+            new Communicator(config);
+
+         firstStart = false;
       }
-
-      foreach(idx; 0..512)
-         new Communicator(config);
+      else
+      {
+         foreach(i, worker; WorkerInfo.instances)
+            if (i < config.minWorkers) worker.reinit(WorkerInfo.Type.STATIC);
+      }
 
       static if (serverino.common.Backend == BackendType.SELECT)
       {
@@ -1511,7 +1542,9 @@ package:
                Communicator communicator = cast(Communicator)(o);
                if (communicator !is null)
                {
-                  if (communicator.clientSkt !is null && (e.events & EPOLLIN) > 0)
+                  // On error/hangup without EPOLLIN, read anyway: the read sees the error (or EOF)
+                  // and drops the connection, instead of epoll waking us up again and again.
+                  if (communicator.clientSkt !is null && (e.events & (EPOLLIN | EPOLLERR | EPOLLHUP)) > 0)
                      communicator.onReadAvailable();
 
                   if (communicator.clientSkt !is null && (e.events & EPOLLOUT) > 0)
@@ -1545,6 +1578,10 @@ package:
 
             foreach(ref kevent e; eventList[0..updates])
             {
+
+               // A change we asked for failed (e.g. deleting a filter that was never added):
+               // it's not an event.
+               if (e.flags & EV_ERROR) continue;
 
                Object o = cast(Object)(cast(void*) e.udata);
 
@@ -1644,7 +1681,7 @@ package:
          // Wait until serverino is resumed or the main thread is stopped.
          while(suspended && !exitRequested)
          {
-            if (!mainThread.isRunning)
+            if (mainThread !is null && !mainThread.isRunning)
             {
                exitRequested = true;
                break;

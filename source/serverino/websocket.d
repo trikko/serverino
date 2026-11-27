@@ -136,6 +136,16 @@ struct WebSocketWorker
       dummySkt.shutdown(SocketShutdown.BOTH);
       dummySkt.close();
 
+      // Nobody else will connect: on Linux the address is abstract, elsewhere it's a file to remove.
+      listener.close();
+      version(linux) { }
+      else
+      {
+         import std.file : remove;
+         try remove(buildPath(tempDir, environment.get("SERVERINO_SOCKET")));
+         catch (Exception e) { }
+      }
+
       // Wait for socket transfer frpm the daemon
       version(Windows)
       {
@@ -153,11 +163,13 @@ struct WebSocketWorker
        // Wait for socket protocol (AF_INET or AF_INET6)
       ushort af_raw;
       auto recv = channel.receive((&af_raw)[0..1]);
+      if (recv != af_raw.sizeof) throw new Exception("Can't receive the socket protocol from the daemon");
       AddressFamily af = cast(AddressFamily)af_raw;
 
       // Wait for headers
       ubyte[DEFAULT_BUFFER_SIZE] buffer = void;
       recv = channel.receive(buffer);
+      if (recv <= 0) throw new Exception("Can't receive the headers from the daemon");
       char[] headers = cast(char[])buffer[0..recv];
 
       // We don't need the channel anymore
@@ -171,8 +183,15 @@ struct WebSocketWorker
 
       // Sending connection upgrade response to the client
       client = new Socket(cast(socket_t)handle, af);
-      client.send(headers);
+
+      // The socket comes from the daemon, where it's non-blocking: switch first, then send it all.
       client.blocking = true;
+      for (size_t sent = 0; sent < headers.length; )
+      {
+         immutable n = client.send(headers[sent..$]);
+         if (n <= 0) throw new Exception("Can't send the upgrade response to the client");
+         sent += n;
+      }
 
       auto proxy = new WebSocket(client);
 

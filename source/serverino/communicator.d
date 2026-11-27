@@ -460,10 +460,13 @@ package class Communicator
 
       if (fileToDelete.length > 0)
       {
+         // Forget it in any case: this communicator is reused, and a later request must never
+         // delete a file that happens to have the same name.
+         scope(exit) fileToDelete = null;
+
          try {
             import std.file : remove;
             remove(fileToDelete);
-            fileToDelete = null;
          }
          catch (Exception e) { warning("Error deleting file: ", e.msg); }
       }

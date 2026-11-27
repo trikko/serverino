@@ -87,7 +87,7 @@ static if (Backend == BackendType.KQUEUE)
 			enum EV_DISABLE = cast(ushort)0x0008;
 			enum EV_ONESHOT = cast(ushort)0x0010;
 			enum EV_CLEAR = cast(ushort)0x0020;
-			enum EV_EOF = cast(ushort)0x0080;
+			enum EV_EOF = cast(ushort)0x8000;
 			enum EV_ERROR = cast(ushort)0x4000;
 
 			enum EVFILT_READ = cast(short)-1;
@@ -348,22 +348,23 @@ class ProcessInfo
 			import core.sys.posix.signal : kill;
 			import core.stdc.errno : errno, ESRCH;
 
-			kill(pid, 0);
-
-			return (errno == ESRCH);
+			// errno is meaningful only if kill() failed
+			return kill(pid, 0) != 0 && errno == ESRCH;
 		}
 		else
 		{
 			import core.sys.windows.winbase : STILL_ACTIVE, GetExitCodeProcess;
 			import core.sys.windows.windef : LPDWORD;
 
+			// No handle (OpenProcess failed: the process is probably gone) or no exit code:
+			// assume it's not running anymore rather than waiting for it forever.
 			if (processHandle)
 			{
 				int ec;
-				GetExitCodeProcess(processHandle, cast(LPDWORD)&ec);
+				if (!GetExitCodeProcess(processHandle, cast(LPDWORD)&ec)) return true;
 				return(ec != STILL_ACTIVE);
 			}
-			else return false;
+			else return true;
 		}
 	}
 
@@ -514,12 +515,16 @@ version(Posix)
 
 			auto nr = recvmsg(socket.handle, &msgh, 0);
 
-			if (nr < 0)
+			// Closed, failed, or no descriptor attached (or truncated): nothing to return
+			if (nr <= 0)
 			{
 				return -1;
 			}
 
 			cmsghdr *cmsgp = CMSG_FIRSTHDR(&msgh);
+
+			if (cmsgp is null || cmsgp.cmsg_level != SOL_SOCKET || cmsgp.cmsg_type != SCM_RIGHTS || cmsgp.cmsg_len < CMSG_LEN(int.sizeof))
+				return -1;
 
 			return *(cast(int*)CMSG_DATA(cmsgp));
 		}
@@ -567,7 +572,11 @@ version(Posix)
 version(Posix)
 {
 	import core.sys.posix.pthread : pthread_self, pthread_t;
-	extern(C) void pthread_setname_np(pthread_t, const(char)*);
+
+	// Not POSIX: every system has its own signature (if any)
+	version(linux) extern(C) int pthread_setname_np(pthread_t, const(char)*) nothrow @nogc;
+	else version(FreeBSD) extern(C) int pthread_setname_np(pthread_t, const(char)*) nothrow @nogc;
+	else version(Darwin) extern(C) int pthread_setname_np(const(char)*) nothrow @nogc; // current thread only
 }
 
 version(Posix) package void setProcessName(string[] names)
@@ -628,8 +637,14 @@ version(Posix) package void setProcessName(string[] names)
       }
    }
 
+	// Thread names are short (15 bytes + \0 on Linux): the last name is the shortest one.
 	import std.string : toStringz;
-	pthread_setname_np(pthread_self(), names[0].toStringz);
+	auto threadName = names[$-1];
+	if (threadName.length > 15) threadName = threadName[0..15];
+
+	version(linux) pthread_setname_np(pthread_self(), threadName.toStringz);
+	else version(FreeBSD) pthread_setname_np(pthread_self(), threadName.toStringz);
+	else version(Darwin) pthread_setname_np(threadName.toStringz);
 }
 
 package immutable static DEFAULT_BUFFER_SIZE = 32*1024;

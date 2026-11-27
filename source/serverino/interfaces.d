@@ -556,7 +556,9 @@ struct Request
             import std.range : drop, takeOne;
             import std.array : array;
 
-            if (_method == "POST")
+            // The content-type of the body is known for every method (PUT, PATCH, ...),
+            // but forms are parsed only for POST, as before.
+            if (_method == "POST" || _data.length > 0)
             {
                auto contentType = "application/octet-stream";
 
@@ -569,7 +571,8 @@ struct Request
                _postDataContentType = cSplitted.front.toLower.strip;
                cSplitted.popFront();
 
-               if (_postDataContentType == "application/x-www-form-urlencoded")
+               if (_method != "POST") { }
+               else if (_postDataContentType == "application/x-www-form-urlencoded")
                {
                   // Ok that's easy...
                   parseArgsString(_data, _post);
@@ -579,14 +582,9 @@ struct Request
                   // The hard way
                   string boundary;
 
-                  // Usually they declare the boundary
-                  if (!cSplitted.empty)
-                  {
-                     boundary = cSplitted.front.strip;
-
-                     if (boundary.startsWith("boundary=")) boundary = boundary[9..$].strip().strip(`"`);
-                     else boundary = string.init;
-                  }
+                  // Usually they declare the boundary (any parameter, any case)
+                  foreach(param; parseHeaderParams(contentType.afterFirst(';')))
+                     if (param[0] == "boundary") boundary = param[1];
 
                   // Sometimes they write it on the first line.
                   if (boundary.empty)
@@ -607,17 +605,18 @@ struct Request
                      bool lastBoundary = false;
                      foreach(chunk; _data.splitter("--" ~ boundary))
                      {
-                        // All chunks must end with \r\n
-                        if (!chunk.endsWith("\r\n"))
-                           continue;
-
-                        // The last one is --boundary--
-                        chunk = chunk[0..$-2];
-                        if (chunk.length == 2 && chunk == "--")
+                        // The last one is --boundary--, maybe followed by CRLF and an epilogue
+                        if (chunk.startsWith("--"))
                         {
                            lastBoundary = true;
                            break;
                         }
+
+                        // All chunks must end with \r\n (the one before the next delimiter)
+                        if (!chunk.endsWith("\r\n"))
+                           continue;
+
+                        chunk = chunk[0..$-2];
 
                         // All chunks must start with \r\n
                         if (!chunk.startsWith("\r\n"))
@@ -625,65 +624,42 @@ struct Request
 
                         chunk = chunk[2..$];
 
-                        bool done = false;
                         string content_disposition;
                         string content_type = "text/plain";
 
-                        // "Headers"
-                        while(true)
+                        // Part headers, then an empty line, then the content
+                        char[] partHeaders;
+                        if (chunk.startsWith("\r\n")) chunk = chunk[2..$]; // No headers at all
+                        else
                         {
+                           auto headersEnd = chunk.indexOf("\r\n\r\n");
 
-                           auto nextLine = chunk.countUntil("\n");
+                           if (headersEnd < 0)
+                              throw new Exception("Invalid boundaries delimitation.");
 
-			                  if(nextLine < 0)
-                             throw new Exception("Invalid boundaries delimitation.");
-
-                           auto line = chunk[0..nextLine];
-
-                           // All lines must end with \r\n
-                           if (!line.endsWith("\r"))
-                              break;
-
-                           line = line[0..$-1];
-
-                           if (line == "\r")
-                           {
-                              done = true;
-                              break;
-                           }
-                           else if (line.toLower.startsWith("content-disposition:"))
-                              content_disposition = line.to!string;
-                           else if (line.toLower.startsWith("content-type:"))
-                              content_type = line.to!string["content-type:".length..$].strip;
-                           else break;
-
-                           if (nextLine + 1 >= chunk.length)
-                              break;
-
-                           chunk = chunk[nextLine+1 .. $];
+                           partHeaders = chunk[0..headersEnd];
+                           chunk = chunk[headersEnd+4..$];
                         }
 
-                        // All chunks must start with \r\n
-                        if (!chunk.startsWith("\r\n")) continue;
-                        chunk = chunk[2..$];
+                        foreach(line; partHeaders.splitter("\r\n"))
+                        {
+                           auto colon = line.indexOf(':');
+                           if (colon <= 0) continue;
+
+                           auto key = line[0..colon].strip.toLower;
+                           auto value = line[colon+1..$].strip;
+
+                           if (key == "content-disposition") content_disposition = value.to!string;
+                           else if (key == "content-type") content_type = value.to!string;
+                           // Other headers (content-transfer-encoding, ...) are ignored
+                        }
 
                         if (content_disposition.empty) continue;
 
-                        // content-disposition fields
-                        auto form_data_raw = content_disposition.splitter(";").drop(1).map!(x=>x.split("=")).array;
+                        // content-disposition: form-data; name="..."; filename="..."
                         string[string] form_data;
-
-                        foreach(f; form_data_raw)
-                        {
-                           if (f.length > 1)
-                           {
-                              auto k = f[0].strip;
-                              auto v = f[1].strip;
-
-                              if (v.length < 2) continue;
-                              form_data[k] = v[1..$-1];
-                           }
-                        }
+                        foreach(param; parseHeaderParams(content_disposition.afterFirst(';')))
+                           form_data[param[0]] = param[1];
 
                         if ("name" !in form_data) continue;
 
@@ -1105,6 +1081,73 @@ struct Request
 
 // Render an unsigned value into a caller-supplied stack buffer. Used on the hot path
 // instead of to!string, which would allocate a new string for every response.
+// The text after the first `sep`, or nothing.
+package string afterFirst(string s, char sep) @safe pure nothrow
+{
+   import std.string : indexOf;
+   auto idx = s.indexOf(sep);
+   return idx < 0 ? string.init : s[idx+1..$];
+}
+
+/+ Parameters of a header value, as in `form-data; name="a"; filename="b;c=d.txt"`
+ + (pass what follows the first `;`). Keys are lowercase, values are unquoted.
+ + `;` and `=` inside quotes are part of the value; `\"` is an escaped quote.
+ + Parameters without `=` are skipped. RFC 9110 §5.6.6
++/
+package string[2][] parseHeaderParams(string s) @safe pure
+{
+   import std.string : strip, toLower, indexOf;
+
+   string[2][] result;
+
+   while (s.length > 0)
+   {
+      // Find the end of this parameter: the first ; outside quotes
+      bool quoted = false;
+      size_t end = 0;
+      for (; end < s.length; end++)
+      {
+         if (quoted && s[end] == '\\') { end++; continue; }
+         if (s[end] == '"') quoted = !quoted;
+         else if (!quoted && s[end] == ';') break;
+      }
+
+      auto param = s[0 .. end < s.length ? end : s.length];
+      s = end < s.length ? s[end+1..$] : string.init;
+
+      auto eq = param.indexOf('=');
+      if (eq < 0) continue;
+
+      string key = param[0..eq].strip.toLower;
+      string value = param[eq+1..$].strip;
+
+      if (value.length >= 2 && value[0] == '"' && value[$-1] == '"')
+      {
+         // Quoted string: drop the quotes and the escapes
+         string unquoted;
+         auto inner = value[1..$-1];
+         for (size_t i = 0; i < inner.length; i++)
+         {
+            if (inner[i] == '\\' && i + 1 < inner.length) i++;
+            unquoted ~= inner[i];
+         }
+         value = unquoted;
+      }
+
+      if (key.length > 0) result ~= [key, value];
+   }
+
+   return result;
+}
+
+unittest
+{
+   auto p = parseHeaderParams(` name="a=b"; filename="x;y.txt" ; foo=bar; Boundary="q\"z"; novalue`);
+   assert(p == [["name", "a=b"], ["filename", "x;y.txt"], ["foo", "bar"], ["boundary", `q"z`]]);
+   assert(parseHeaderParams("") == null);
+   assert("multipart/form-data; boundary=abc".afterFirst(';') == " boundary=abc");
+}
+
 package char[] uintToChars(size_t N)(return scope ref char[N] buffer, size_t value) @safe @nogc nothrow pure
 {
    size_t idx = N;
@@ -1333,6 +1376,7 @@ struct Output
    @safe void clearHeaders() { _internal._headers.length = 0; }
 
    /** Serve a file from disk. If you want to delete the file after serving it, use `serveFile!(OnFileServed.deleteFile)`.
+    * Returns `false` if the file doesn't exist: the status is then set to 404, with an empty body.
     * ---
     * // Serve a file from disk
     * output.serveFile("path/to/file.html");
@@ -1340,8 +1384,6 @@ struct Output
     */
    bool serveFile(OnFileServed action = OnFileServed.KeepFile)(const string path, bool guessMime = true)
    {
-      _internal._dirty = true;
-
       import std.file : exists, getSize, isFile;
       import std.path : extension, baseName;
       import std.stdio : File;
@@ -1353,8 +1395,13 @@ struct Output
          if (path.startsWith("/") && exists("." ~ path) && isFile("." ~ path))
             warning("Do you mean `." ~ path ~ "`, maybe?");
 
+         // Answer 404 (and stop here, as for any other response). The body is left empty:
+         // the caller can still write its own, or change the status, after a `false`.
+         status = 404;
          return false;
       }
+
+      _internal._dirty = true;
 
       if (!_internal._headers.canFind!(x=>x.key == "content-type"))
       {
@@ -1446,8 +1493,9 @@ struct Output
                ".mml" : "text/mathml"
             ];
 
-            if (path.extension in mimes)
-               header = mimes[path.extension];
+            import std.uni : toLower;
+            if (auto mime = path.extension.toLower in mimes)
+               header = *mime;
          }
 
          addHeader("content-type", header);
@@ -2147,13 +2195,10 @@ class WebSocket
             return WebSocketMessage.init;
          }
 
-         import std.system : endian, Endian;
-         import std.bitmanip : swapEndian;
+         // Network byte order. Copied, not cast: cursor can start at any (unaligned) offset.
+         import std.bitmanip : bigEndianToNative;
 
-         static if(endian == Endian.littleEndian)
-            const ushort header = swapEndian((cast(ushort[])(cursor[0..2]))[0]);
-         else
-            const ushort header = (cast(ushort[])(cursor[0..2]))[0];
+         const ushort header = bigEndianToNative!ushort(cursor[0..2]);
 
          cursor = cursor[2..$];
 
@@ -2171,10 +2216,7 @@ class WebSocket
             if (cursor.length < ushort.sizeof)
                return WebSocketMessage.init;
 
-            static if (endian == Endian.littleEndian)
-               payloadLength = swapEndian((cast(ushort[])(cursor[0..ushort.sizeof]))[0]);
-            else
-               payloadLength = (cast(ushort[])(cursor[0..ushort.sizeof]))[0];
+            payloadLength = bigEndianToNative!ushort(cursor[0..ushort.sizeof]);
 
             cursor = cursor[ushort.sizeof..$];
          }
@@ -2183,10 +2225,13 @@ class WebSocket
             if (cursor.length < ulong.sizeof)
                return WebSocketMessage.init;
 
-            static if (endian == Endian.littleEndian)
-               payloadLength = cast(size_t)swapEndian((cast(ulong[])(cursor[0..ulong.sizeof]))[0]);
-            else
-               payloadLength = cast(size_t)(cast(ulong[])(cursor[0..ulong.sizeof]))[0];
+            immutable ulong len64 = bigEndianToNative!ulong(cursor[0..ulong.sizeof]);
+
+            // Don't let a client make us wait (and buffer) for an impossible message
+            if (len64 > size_t.max / 2)
+               throw new Exception("WebSocket frame too large");
+
+            payloadLength = cast(size_t)len64;
 
             cursor = cursor[ulong.sizeof..$];
          }
@@ -2244,7 +2289,7 @@ class WebSocket
          {
             debug log("PING received, sending PONG");
             sendMessage(WebSocketMessage(WebSocketMessage.OpCode.Pong, msgData));
-            return WebSocketMessage.init;
+            continue; // Another message may already be in the buffer
          }
 
          auto msg = WebSocketMessage(msgOpcode, msgData);

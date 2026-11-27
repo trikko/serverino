@@ -229,12 +229,17 @@ struct Worker
       // Prevent read from stdin
       {
          import std.stdio : stdin, fopen;
+         import core.stdc.stdio : fclose;
 
          version(Windows)  auto nullSink = fopen("NUL", "r");
          version(Posix)    auto nullSink = fopen("/dev/null", "r");
 
+         assert(nullSink !is null, "Too many open files. Can't open the null device.");
          auto ret = dup2(fileno(nullSink), fileno(stdin.getFP));
          assert(ret != -1, "Too many open files. Can't redirect stdin to /dev/null.");
+
+         // stdin is a copy now: this one is not needed anymore
+         fclose(nullSink);
       }
 
       tryInit!Modules();
@@ -387,7 +392,9 @@ struct Worker
             data.length = size;
          }
 
-         if(data.array.length == 0)
+         // Nothing, or only part of a request, before the socket was closed: don't run the
+         // endpoints on a truncated request.
+         if(data.array.length == 0 || !sizeRead || data.array.length < size)
          {
             if (daemonProcess.isTerminated()) log("Killing worker. [REASON: daemon is not running]");
             else log("Killing worker. [REASON: socket closed?]");
@@ -507,45 +514,33 @@ struct Worker
             output._internal._httpVersion = request._internal._httpVersion;
             output._internal._signature = config.serverSignature;
 
+            // path[0..pathLen] is the path, path[queryStart..queryEnd] the query string.
+            // A fragment (#...) should never be sent by a client: if it is, it's dropped.
+            size_t pathLen = path.length;
+            size_t queryStart = path.length;
+            size_t queryEnd = path.length;
             bool insidePath = true;
-            size_t pathLen = 0;
-            size_t queryStart = 0;
-            size_t queryLen = 0;
 
             foreach(i, const x; path)
             {
-               if (insidePath)
+               if (x == '#')
                {
-                  if (x == '?')
+                  if (insidePath)
                   {
                      pathLen = i;
-                     queryStart = i+1;
-                     insidePath = false;
+                     queryStart = i;
                   }
-                  else if (x == '#')
-                  {
-                     pathLen = i;
-                     break;
-                  }
+
+                  queryEnd = i;
+                  break;
                }
-               else
+               else if (insidePath && x == '?')
                {
-                  // Should not happen!
-                  if (x == '#')
-                  {
-                     queryLen = i;
-                     break;
-                  }
+                  pathLen = i;
+                  queryStart = i+1;
+                  insidePath = false;
                }
             }
-
-            if (pathLen == 0)
-            {
-               pathLen = path.length;
-               queryStart = path.length;
-            }
-
-            queryLen = path.length;
 
             // Just to prevent uri attack like
             // GET /../../non_public_file
@@ -590,7 +585,7 @@ struct Worker
             }
 
             request._internal._path           = normalize(cast(string)path[0..pathLen]);
-            request._internal._rawQueryString = cast(string)path[queryStart..queryLen];
+            request._internal._rawQueryString = cast(string)path[queryStart..queryEnd];
             request._internal._method         = cast(string)method;
             request._internal._isSecure       = (requestFlags & DaemonToWorkerHeader.Flags.SECURE) != 0;
 
@@ -676,6 +671,7 @@ struct Worker
                   size_t tries   = 0;
 
                   Socket s = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+                  scope(exit) s.close();
 
                   // Wait for the process to start
                   while(true)
@@ -846,7 +842,13 @@ struct Worker
                   critical(format("%s:%s Uncaught exception: %s", e.file, e.line, e.msg));
                   critical(format("-------\n%s",e.info));
 
+                  // Drop whatever the endpoint left behind (partial body, headers, a file to serve):
+                  // a file's content-length with an inline body would desync the connection.
+                  immutable savedHttpVersion = output._internal._httpVersion;
+                  output._internal.clear();
+                  output._internal._httpVersion = savedHttpVersion;
                   output.status = 500;
+                  output._internal._zeroBody = true;
                   return WorkerPayload.Flags.HTTP_RESPONSE_INLINE;
                }
 

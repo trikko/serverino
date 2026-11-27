@@ -225,6 +225,23 @@ int wakeServerino(Modules...)(ref ServerinoConfig config)
       return config.returnCode;
    }
 
+   // Workers and websockets don't run @onServerInit: the daemon passes them its logger settings.
+   if (ServerinoProcess.isDynamicComponent)
+   {
+      import std.process : environment;
+      import std.conv : to;
+      import std.experimental.logger : LogLevel;
+
+      if (auto v = environment.get("SERVERINO_WORKER_CONFIG_OVERRIDE_LOGGER"))
+         config.daemonConfig.overrideLogger = (v == "1");
+
+      if (auto v = environment.get("SERVERINO_WORKER_CONFIG_LOG_LEVEL"))
+      {
+         try config.daemonConfig.logLevel = v.to!LogLevel;
+         catch (Exception e) { }
+      }
+   }
+
    if (config.daemonConfig.overrideLogger)
    {
       import std.experimental.logger : sharedLog;
