@@ -124,6 +124,12 @@ if (Daemon.bootFailed) { stderr.writeln(Daemon.bootError); return 1; }
 Waiting on `bootCompleted` alone would wait forever. With `ServerinoMain` none of
 this applies: the return code is the process exit code.
 
+The same goes for a daemon that stops because of an error rather than a shutdown
+request: with `ServerinoMain` the process exits with code 1, so a supervisor such as
+systemd (`Restart=on-failure`) restarts it; with `ServerinoBackground` check
+`Daemon.exitFailed` and `Daemon.exitError` once the daemon is gone *(since 0.8.8: before,
+the daemon exited with code 0 and only "Goodbye!" in the log)*.
+
 Your `main()` runs only in the main process: worker and WebSocket processes start
 from the same executable but exit when they're done, without ever reaching it.
 

@@ -48,6 +48,7 @@ document.getElementById('symbolSearchPane').style.display = 'block';</script>
 		<div id="main-contents">
 			<div>
 				<h1>Function Output.serveFile</h1><p>Serve a file from disk. If you want to delete the file after serving it, use <code class="lang-d"><span class="pln">serveFile</span><span class="pun">!(</span><span class="typ">OnFileServed<wbr/></span><span class="pun">.</span><span class="pln">deleteFile</span><span class="pun">)</span></code>.
+ Returns <code class="lang-d"><span class="kwd">false</span></code> if the file doesn't exist: the status is then set to 404, with an empty body.
 </p>
 				<div class="prototype">
 					<code class="lang-d">
