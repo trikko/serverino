@@ -284,7 +284,11 @@ int wakeServerino(Modules...)(ref ServerinoConfig config)
       import core.stdc.stdlib : exit;
       exit(0);
    }
-   else Daemon.wake!Modules(daemonConfig, workerConfig);
+   else
+   {
+      Daemon.wake!Modules(daemonConfig, workerConfig);
+      if (Daemon.exitFailed) return 1;
+   }
 
    return 0;
 }

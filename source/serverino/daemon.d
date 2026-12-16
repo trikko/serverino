@@ -742,6 +742,16 @@ static:
       bootFailure = true;
    }
 
+   /++ Did the daemon stop because of an error, rather than a shutdown request?
+    +
+    + With `ServerinoMain` the process then exits with code 1. With `ServerinoBackground`
+    + check it yourself once the daemon is gone, and return an error from `main()`.
+   +/
+   bool exitFailed() @safe @nogc nothrow { return exitFailure; }
+
+   /// Why the daemon stopped with an error. Empty if it didn't.
+   string exitError() @trusted nothrow { return cast(string)exitErrorMessage; }
+
    /// Reload all workers
    void reload() @safe @nogc nothrow { reloadRequested = true; }
 
@@ -1451,6 +1461,20 @@ package:
             import core.stdc.errno : EINTR;
             if (updates < 0 && waitErrno == EINTR) continue;
 
+            // Nobody asked to stop: the wait itself is broken. Exit with an error, so a supervisor restarts us.
+            if (updates < 0 && !exitRequested)
+            {
+               import core.stdc.string : strerror;
+               import std.string : fromStringz;
+               import std.conv : to;
+               import std.experimental.logger : critical;
+
+               immutable reason = "Event loop wait failed: " ~ strerror(waitErrno).fromStringz.idup ~ " (errno " ~ waitErrno.to!string ~ ")";
+               critical(reason);
+               exitErrorMessage = reason;
+               exitFailure = true;
+            }
+
             // If not, exit.
             if (isMainThread) removeCanary();
             break;
@@ -1887,6 +1911,8 @@ package:
       static shared bool ready           = false;
       static shared bool bootFailure     = false;
       static shared string bootErrorMessage = null;
+      static shared bool exitFailure     = false;
+      static shared string exitErrorMessage = null;
       static shared bool suspended       = false;
       static shared bool isDaemonRunning = false;
 
