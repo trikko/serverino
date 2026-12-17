@@ -671,19 +671,8 @@ struct Request
                         else
                         {
                            fd.filename = form_data["filename"];
-                           import core.atomic : atomicFetchAdd;
-                           import std.path : extension, buildPath;
-                           import std.file : tempDir;
-                           import std.datetime : ClockType;
-
-                           string now = Clock.currTime!(ClockType.coarse).toUnixTime.to!string;
-                           string uploadId = "%05d".format(atomicFetchAdd(_uploadId, 1));
-                           string path = tempDir.buildPath("upload_%s_%s_%s%s".format(now, myPID, uploadId, extension(fd.filename)));
-
-                           fd.path = path;
-
-                           import std.file : write;
-                           write(path, chunk);
+                           import std.path : extension;
+                           fd.path = saveUpload(chunk, myPID, extension(fd.filename));
                         }
 
                         _form ~= SafeAccessParam!(FormData)(fd.name, fd);
@@ -752,6 +741,54 @@ struct Request
       }
 
       ~this() { clearFiles(); }
+
+      // Exclusive create (no symlinks, no existing files), readable by the worker's user only
+      string saveUpload(const(char)[] data, string pid, string ext)
+      {
+         import std.path : buildPath;
+         import std.conv : octal;
+
+         foreach(attempt; 0..100)
+         {
+            string path = uploadDir.buildPath("upload_%s_%05d%s".format(pid, _uploadId++, ext));
+
+            version(Posix)
+            {
+               import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW, O_CLOEXEC;
+               import core.sys.posix.unistd : write, close;
+               import core.stdc.errno : errno, EEXIST, EINTR;
+               import std.string : toStringz;
+
+               int fd = open(path.toStringz, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, octal!600);
+               if (fd < 0)
+               {
+                  if (errno == EEXIST) continue; // left by a crashed worker with the same pid
+                  throw new Exception("Can't save the uploaded file");
+               }
+
+               scope(exit) close(fd);
+
+               while (data.length > 0)
+               {
+                  auto w = write(fd, data.ptr, data.length);
+                  if (w < 0 && errno == EINTR) continue;
+                  if (w <= 0) { import std.file : remove; try remove(path); catch (Exception e) { } throw new Exception("Can't save the uploaded file"); }
+                  data = data[w..$];
+               }
+
+               return path;
+            }
+            else
+            {
+               import std.file : exists, write;
+               if (exists(path)) continue;
+               write(path, data);
+               return path;
+            }
+         }
+
+         throw new Exception("Can't save the uploaded file");
+      }
 
 
       // A value on each line: `\\` and newlines are escaped (a decoded query string can contain them)

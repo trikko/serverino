@@ -895,6 +895,18 @@ package:
             workerEnvironment["SERVERINO_WORKER_CONFIG_ENABLE_SERVER_SIGNATURE"] = workerConfig.serverSignature?"1":"0";
             workerEnvironment["SERVERINO_WORKER_CONFIG_LOG_LEVEL"] = config.logLevel.to!string;
             workerEnvironment["SERVERINO_WORKER_CONFIG_OVERRIDE_LOGGER"] = config.overrideLogger ? "1" : "0";
+
+            long uploadOwner = -1;
+            version(Posix)
+            {
+               import core.sys.posix.pwd : getpwnam;
+               import std.string : toStringz;
+
+               if (workerConfig.user.length > 0)
+                  if (auto pw = getpwnam(workerConfig.user.toStringz)) uploadOwner = pw.pw_uid;
+            }
+
+            workerEnvironment["SERVERINO_UPLOAD_DIR"] = createUploadDir(uploadOwner);
          }
       }
 

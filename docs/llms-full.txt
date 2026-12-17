@@ -346,6 +346,11 @@ Returned by `request.form.read("field")`.
 Copy or move an uploaded file before returning: the temporary file does not
 survive the request.
 
+Uploaded files are saved in a private directory of the daemon (mode 0700, owned by
+the workers' user) with mode 0600. A copy gets the usual permissions, but a
+`rename()` keeps 0600: `chmod` it if another user (e.g. nginx) must read it.
+*(since 0.8.9)*
+
 ---
 
 ## 8. Output (serverino.interfaces)

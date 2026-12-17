@@ -840,3 +840,72 @@ string thisExePathWithFallback()
 		throw new Exception("Can't get executable path");
 	}
 }
+
+version(Posix) private extern(C) char* mkdtemp(char*) nothrow @nogc;
+
+// Private directory (0700) for the uploaded files: created by the daemon, inherited by the workers
+private __gshared string uploadDirPath;
+private __gshared bool uploadDirOwned;
+
+// The daemon creates its own directory; ownerUid gives it to the workers' user when they drop root.
+package string createUploadDir(long ownerUid = -1)
+{
+	import std.file : tempDir;
+	import std.path : buildPath;
+	import std.process : thisProcessID;
+	import std.conv : to;
+
+	if (uploadDirOwned) return uploadDirPath;
+
+	version(Posix)
+	{
+		import core.sys.posix.unistd : chown, geteuid, uid_t, gid_t;
+		import std.string : toStringz;
+
+		// mkdtemp: random name, 0700, fails instead of reusing an existing path or a symlink
+		char[] tpl = (buildPath(tempDir, "serverino-" ~ thisProcessID.to!string ~ "-XXXXXX") ~ "\0").dup;
+		if (mkdtemp(tpl.ptr) is null) throw new Exception("Can't create the upload directory in " ~ tempDir);
+		string path = tpl[0..$-1].idup;
+
+		if (ownerUid >= 0 && geteuid() == 0 && chown(path.toStringz, cast(uid_t)ownerUid, cast(gid_t)-1) != 0)
+			throw new Exception("Can't give the upload directory to the workers' user");
+	}
+	else
+	{
+		import std.file : mkdir, FileException;
+		import std.uuid : randomUUID;
+
+		// The temp directory is already per user on Windows: mkdir fails if the name exists.
+		string path;
+		foreach(i; 0..100)
+		{
+			path = buildPath(tempDir, "serverino-" ~ thisProcessID.to!string ~ "-" ~ randomUUID().toString()[$-12..$]);
+			try { mkdir(path); break; }
+			catch (FileException e) { path = null; }
+		}
+
+		if (path is null) throw new Exception("Can't create the upload directory in " ~ tempDir);
+	}
+
+	uploadDirPath = path;
+	uploadDirOwned = true;
+	return path;
+}
+
+// Where a worker saves the uploaded files: the daemon's directory, or a private one of its own.
+package string uploadDir()
+{
+	if (uploadDirPath.length) return uploadDirPath;
+
+	import std.process : environment;
+	auto inherited = environment.get("SERVERINO_UPLOAD_DIR");
+
+	if (inherited.length) return uploadDirPath = inherited;
+	return createUploadDir();
+}
+
+shared static ~this()
+{
+	import std.file : rmdirRecurse, exists;
+	if (uploadDirOwned) try { if (exists(uploadDirPath)) rmdirRecurse(uploadDirPath); } catch (Exception e) { }
+}
