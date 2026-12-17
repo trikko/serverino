@@ -754,12 +754,12 @@ struct Request
 
             version(Posix)
             {
-               import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW, O_CLOEXEC;
+               import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW;
                import core.sys.posix.unistd : write, close;
                import core.stdc.errno : errno, EEXIST, EINTR;
                import std.string : toStringz;
 
-               int fd = open(path.toStringz, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, octal!600);
+               int fd = open(path.toStringz, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, octal!600);
                if (fd < 0)
                {
                   if (errno == EEXIST) continue; // left by a crashed worker with the same pid
