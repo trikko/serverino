@@ -502,28 +502,9 @@ package class Communicator
 
       isKeepAlive = current.connection == ProtoRequest.Connection.KeepAlive;
 
-      // A signal could block the send, so we loop until all the data is sent or an error occurs
-      {
-         size_t offset = 0;
-
-         while(offset < current.data.length)
-         {
-            immutable written = worker.unixSocket.send(current.data[offset..$]);
-
-            if (written > 0) offset += written;
-            else
-            {
-               version(Posix)
-               {
-                  import core.stdc.errno : errno, EINTR;
-                  if (written < 0 && errno == EINTR) continue;
-               }
-
-               warning("Can't send the request to the worker. [REASON: socket error]");
-               break;
-            }
-         }
-      }
+      // With the backlog the requests for the same worker leave together, at the end of the loop turn
+      if (config.workerBacklog > 0) worker.sendLater(current.data);
+      else worker.send(current.data);
 
       auto sent = requestToProcess;
       requestToProcess = requestToProcess.next;

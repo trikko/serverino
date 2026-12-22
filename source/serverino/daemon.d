@@ -202,6 +202,7 @@ package class WorkerInfo
       backlogCount = 0;
       backlogBytes = 0;
       backlogPartial.clear();
+      outgoing.clear();
    }
 
    pragma(inline, true)
@@ -383,6 +384,45 @@ package class WorkerInfo
 
       if (backlogCount == 0 && status == WorkerInfo.State.PROCESSING)
          setStatus(WorkerInfo.State.IDLING);
+   }
+
+   // Send data to the worker. A signal could interrupt it, so we loop until all is sent or an error occurs
+   void send(const(void)[] data)
+   {
+      while(data.length > 0)
+      {
+         immutable written = unixSocket.send(data);
+
+         if (written > 0) data = data[written..$];
+         else
+         {
+            version(Posix)
+            {
+               import core.stdc.errno : errno, EINTR;
+               if (written < 0 && errno == EINTR) continue;
+            }
+
+            warning("Can't send the request to the worker. [REASON: socket error]");
+            break;
+         }
+      }
+   }
+
+   // Keep a request aside until flushOutgoing(). The big ones are sent at once, to avoid a copy.
+   void sendLater(const(char)[] data)
+   {
+      if (outgoing.length + data.length > MAX_BACKLOG_BYTES) flushOutgoing();
+
+      if (data.length > MAX_BACKLOG_BYTES) send(data);
+      else outgoing.append(data);
+   }
+
+   void flushOutgoing()
+   {
+      if (outgoing.length == 0) return;
+
+      send(outgoing.array);
+      outgoing.clear();
    }
 
    // Queue a communicator whose request (of `size` bytes) has just been sent to this worker.
@@ -637,6 +677,7 @@ package:
    size_t[]                backlogSizes;     // Bytes of each request in flight
    size_t                  backlogBytes      = 0;  // Their sum: they could still be in the socket buffer
    DataBuffer!ubyte        backlogPartial;   // A response split across two reads
+   DataBuffer!char         outgoing;         // Requests to send at the end of the loop turn
    static size_t           backlogDepth      = 0;
 
    // Buffers of the unix socket between the daemon and a worker.
@@ -1674,6 +1715,10 @@ package:
 
                assert(communicator.requestToProcess !is null);
 
+               // Starting a process takes a while: the requests already assigned must not wait for it
+               if (config.workerBacklog > 0)
+                  foreach(w; WorkerInfo.instances) w.flushOutgoing();
+
                deadWorkers.front.reinit(WorkerInfo.Type.DYNAMIC);
                communicator.setWorker(deadWorkers.front);
                deadWorkers.popFront;
@@ -1704,6 +1749,9 @@ package:
                front.setWorker(best);
             }
          }
+
+         if (config.workerBacklog > 0)
+            foreach(w; WorkerInfo.instances) w.flushOutgoing();
       }
 
       if (suspended)
