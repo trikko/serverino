@@ -56,6 +56,23 @@ void secure(Request request, Output output) { output ~= request.isSecure ? "secu
 @endpoint @route!"/remote-ip"
 void remoteIp(Request request, Output output) { output ~= request.header.read("x-remote-ip", "<none>"); }
 
+enum WS_SIZE = 8 * 1024 * 1024;
+
+@onWebSocketUpgrade bool upgrade(Request request) { return request.path == "/ws"; }
+
+// Slow on purpose: it reads late, then sends more than the sockets can hold
+@endpoint @route!"/ws"
+void webSocket(Request request, WebSocket ws)
+{
+   Thread.sleep(500.msecs);
+
+   WebSocketMessage msg;
+   while (!msg.isValid && !WebSocket.killRequested) msg = ws.receiveMessage();
+
+   auto data = msg.as!(ubyte[]);
+   ws.send(data ~ data);
+}
+
 // ----------------------------------------------------------------------------
 
 auto client()
@@ -137,4 +154,35 @@ void test()
    // the server never restarted: it still answers on both listeners
    assert(plain("/secure") == "insecure");
    assert(tls("/secure") == "secure");
+
+   // ---- (6) websocket over TLS: both sides are slower than the other one, nothing must be lost
+   {
+      auto pipes = pipeProcess(["openssl", "s_client", "-quiet", "-connect", "127.0.0.1:" ~ TLS_PORT.to!string],
+         Redirect.stdin | Redirect.stdout | Redirect.stderr);
+      scope(exit) { if (!tryWait(pipes.pid).terminated) kill(pipes.pid); wait(pipes.pid); }
+
+      pipes.stdin.rawWrite("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ~
+         "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+      pipes.stdin.flush();
+
+      string line;
+      do { line = pipes.stdout.readln(); assert(line.length > 0, "websocket closed"); } while (line.strip.length > 0);
+
+      // A binary frame, with an all-zero mask
+      auto payload = new ubyte[](WS_SIZE);
+      foreach (i, ref b; payload) b = cast(ubyte)(i * 31 + i / 256);
+
+      pipes.stdin.rawWrite(cast(ubyte[])[0x82, 0xFF] ~ nativeToBigEndian(ulong(WS_SIZE))[] ~ cast(ubyte[])[0, 0, 0, 0]);
+      pipes.stdin.rawWrite(payload);
+      pipes.stdin.flush();
+
+      Thread.sleep(1500.msecs);
+
+      ubyte[10] header;
+      pipes.stdout.rawRead(header[]);
+      assert(header[0..2] == [0x82, 127] && header[2..10].bigEndianToNative!ulong == WS_SIZE * 2, header.to!string);
+
+      foreach (_; 0..2)
+         assert(pipes.stdout.rawRead(new ubyte[](WS_SIZE)) == payload, "websocket data lost or corrupted");
+   }
 }

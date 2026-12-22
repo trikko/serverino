@@ -780,6 +780,21 @@ struct Worker
                      output._internal._zeroBody = true;
                   }
 
+                  // The endpoint could have deleted the file after serveFile()
+                  if (output._internal._sendFile.length > 0)
+                  {
+                     import std.file : getSize;
+
+                     try output._internal._sendFileSize = output._internal._sendFile.getSize.to!size_t;
+                     catch (Exception e)
+                     {
+                        warning("The file to serve is not there anymore: ", e.msg);
+                        output._internal._sendFile = null;
+                        output._internal._zeroBody = true;
+                        output.status = 404;
+                     }
+                  }
+
                   WorkerPayload.Flags flags = (output._internal._keepAlive?WorkerPayload.Flags.HTTP_KEEP_ALIVE:WorkerPayload.Flags.init);
 
                   /+ A HEAD that asked for a file gets the headers and nothing else.

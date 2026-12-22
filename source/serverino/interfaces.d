@@ -756,13 +756,14 @@ struct Request
             {
                import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW;
                import core.sys.posix.unistd : write, close;
-               import core.stdc.errno : errno, EEXIST, EINTR;
+               import core.stdc.errno : errno, EEXIST, EINTR, ENOENT;
                import std.string : toStringz;
 
                int fd = open(path.toStringz, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, octal!600);
                if (fd < 0)
                {
                   if (errno == EEXIST) continue; // left by a crashed worker with the same pid
+                  if (errno == ENOENT && attempt == 0 && restoreUploadDir()) continue; // /tmp has been cleaned
                   throw new Exception("Can't save the uploaded file");
                }
 
@@ -782,6 +783,7 @@ struct Request
             {
                import std.file : exists, write;
                if (exists(path)) continue;
+               if (attempt == 0) restoreUploadDir();
                write(path, data);
                return path;
             }
@@ -938,6 +940,16 @@ struct Request
          else return s.idup;
       }
 
+      // Cookies are not always percent-encoded (RFC 6265), and they can come from anywhere: a `%` that
+      // doesn't decode is part of the text.
+      private static string decodeCookie(in char[] s)
+      {
+         import std.uri : URIException;
+
+         try return decodeArg!false(s);
+         catch (URIException e) return s.idup;
+      }
+
       pragma(inline, true)
       private void parseArgsString(bool isCookie = false)(in char[] s, ref SafeAccessParam!(string)[] output)
       {
@@ -952,17 +964,18 @@ struct Request
          else { bool isSeparator(in char c) { return c == '&'; } }
 
          // `+` is a space only in the form encoding, not in cookies (RFC 6265)
-         enum plusAsSpace = !isCookie;
+         static if (isCookie) { alias decodeKey = decodeCookie; alias decodeValue = decodeCookie; }
+         else { alias decodeKey = decodeArg!false; alias decodeValue = decodeArg!true; }
 
          searchKey:
             if (curIdx >= s.length)
             {
-               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(decodeArg!false(s[lastIdx..curIdx]), "");
+               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(decodeKey(s[lastIdx..curIdx]), "");
                return;
             }
             else if(isSeparator(s[curIdx]))
             {
-               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(decodeArg!false(s[lastIdx..curIdx]), "");
+               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(decodeKey(s[lastIdx..curIdx]), "");
 
                curIdx++;
                lastIdx = curIdx;
@@ -970,7 +983,7 @@ struct Request
             }
             else if (s[curIdx] == '=')
             {
-               key = decodeArg!false(s[lastIdx..curIdx]);
+               key = decodeKey(s[lastIdx..curIdx]);
                curIdx++;
                lastIdx = curIdx;
                goto searchValue;
@@ -984,13 +997,13 @@ struct Request
          searchValue:
             if (curIdx >= s.length)
             {
-               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(key, decodeArg!plusAsSpace(s[lastIdx..curIdx]));
+               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(key, decodeValue(s[lastIdx..curIdx]));
                else output ~= SafeAccessParam!(string)(key, "");
                return;
             }
             else if(isSeparator(s[curIdx]))
             {
-               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(key, decodeArg!plusAsSpace(s[lastIdx..curIdx]));
+               if (curIdx != lastIdx) output ~= SafeAccessParam!(string)(key, decodeValue(s[lastIdx..curIdx]));
                else output ~= SafeAccessParam!(string)(key, "");
 
                curIdx++;
@@ -1041,6 +1054,7 @@ struct Request
          assert(parse!true("a=1;b=2;") == [P("a", "1"), P("b", "2")]);
          assert(parse!true("session=a%3Db") == [P("session", "a=b")]);
          assert(parse!true("a=b+c; d=e%2Bf%20g") == [P("a", "b+c"), P("d", "e+f g")]);
+         assert(parse!true("promo=50%; b=%zz; c=%FF; d=%20") == [P("promo", "50%"), P("b", "%zz"), P("c", "%FF"), P("d", " ")]);
       }
 
       char[] _data;
@@ -1116,8 +1130,6 @@ struct Request
    package RequestImpl* _internal;
 }
 
-// Render an unsigned value into a caller-supplied stack buffer. Used on the hot path
-// instead of to!string, which would allocate a new string for every response.
 // The text after the first `sep`, or nothing.
 package string afterFirst(string s, char sep) @safe pure nothrow
 {
@@ -1185,6 +1197,8 @@ unittest
    assert("multipart/form-data; boundary=abc".afterFirst(';') == " boundary=abc");
 }
 
+// Render an unsigned value into a caller-supplied stack buffer. Used on the hot path
+// instead of to!string, which would allocate a new string for every response.
 package char[] uintToChars(size_t N)(return scope ref char[N] buffer, size_t value) @safe @nogc nothrow pure
 {
    size_t idx = N;
@@ -1414,6 +1428,7 @@ struct Output
 
    /** Serve a file from disk. If you want to delete the file after serving it, use `serveFile!(OnFileServed.deleteFile)`.
     * Returns `false` if the file doesn't exist: the status is then set to 404, with an empty body.
+    * The same if the worker is not allowed to read it, with status 403.
     * ---
     * // Serve a file from disk
     * output.serveFile("path/to/file.html");
@@ -1436,6 +1451,20 @@ struct Output
          // the caller can still write its own, or change the status, after a `false`.
          status = 404;
          return false;
+      }
+
+      // Serve only what the worker's user can read (see setWorkerUser)
+      version(Posix)
+      {
+         import core.sys.posix.unistd : access, R_OK;
+         import std.string : toStringz;
+
+         if (access(path.toStringz, R_OK) != 0)
+         {
+            warning("Trying to serve file `", path, "`, but the worker is not allowed to read it.");
+            status = 403;
+            return false;
+         }
       }
 
       _internal._dirty = true;
@@ -1680,16 +1709,13 @@ struct Output
       bool            _dirty;
       DataBuffer!char _sendBuffer;
       DataBuffer!char _headersBuffer;
-      string          _buffer;
       string          _sendFile;
-      Socket          _channel;
-      bool            _flushed;
+      size_t          _sendFileSize;
       bool            _zeroBody;
       bool            _doNotSendBody;  // Send real content-length header also if !_zeroBody is false (HEAD request)
       bool            _websocket;
       bool            _deleteOnClose;
       bool            _signature;
-      bool            _isChunked;
 
       private static immutable string[ushort] StatusCode;
 
@@ -1764,10 +1790,8 @@ struct Output
 
             if (_sendFile.length > 0)
             {
-               import std.file : getSize;
-               size_t fs = _sendFile.getSize().to!size_t;
                char[24] fsDigits = void;
-               _headersBuffer.append("content-length: ", uintToChars(fsDigits, fs), "\r\n");
+               _headersBuffer.append("content-length: ", uintToChars(fsDigits, _sendFileSize), "\r\n");
             }
             else if (_zeroBody) _headersBuffer.append("content-length: 0\r\n");
             else
@@ -1837,13 +1861,13 @@ struct Output
          _cookies = null;   // Cookie has no default ctor, so its capacity can't be kept
          _headers.length = 0; _headers.assumeSafeAppend();
          _keepAlive = false;
-         _flushed = false;
          _headersBuffer.clear();
          _sendBuffer.clear();
          _zeroBody = false;
          _doNotSendBody = false;
          _websocket = false;
          _sendFile = null;
+         _sendFileSize = 0;
          _deleteOnClose = false;
       }
    }

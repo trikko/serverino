@@ -102,7 +102,7 @@ private void waitWorkers(string name)
 
 unittest
 {
-   string[] tests = ["test-01", "test-02", "test-03", "test-05", "test-06"];
+   string[] tests = ["test-01", "test-02", "test-03", "test-05", "test-06", "test-07"];
    if (https) tests ~= "test-04";
 
    string[] examples = [
@@ -131,6 +131,8 @@ unittest
 
    test("test-06");
 
-   foreach (t; ["test-01", "test-02"])
+   test("test-07");
+
+   foreach (t; ["test-01", "test-02", "test-07"])
       test(t, ["SERVERINO_TEST_BACKLOG" : "1"]);
 }

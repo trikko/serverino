@@ -231,14 +231,14 @@ package class TlsStream
 
     ~this()
     {
-        if (ssl !is null) { SSL_free(ssl); ssl = null; }
-        releaseContext();
+        release();
     }
 
-    // Called by the communicator when the connection is dropped, so that a
-    // retired context is freed right away instead of waiting for the GC.
-    void releaseContext()
+    // Called by the communicator when the connection is dropped: OpenSSL's memory is not the GC's.
+    void release()
     {
+        if (ssl !is null) { SSL_free(ssl); ssl = null; }
+
         if (context !is null)
         {
             context.release();

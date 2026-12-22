@@ -31,9 +31,8 @@ import serverino.daemon : WorkerInfo, now, Daemon;
 import serverino.config : DaemonConfigPtr, Listener;
 import serverino.tls;
 
-import std.socket : Socket, SocketOption, SocketOptionLevel, lastSocketError, wouldHaveBlocked, SocketShutdown, socket_t, socketPair;
+import std.socket : Socket, lastSocketError, wouldHaveBlocked, SocketShutdown, socket_t, socketPair;
 import std.string: join;
-import std.algorithm : strip;
 import std.conv : text, to;
 import std.experimental.logger : log, info, warning, error;
 import std.stdio : File;
@@ -44,8 +43,6 @@ static if (serverino.common.Backend == BackendType.EPOLL)
    import core.sys.linux.epoll : EPOLLIN, EPOLLOUT;
 }
 
-
-extern(C) long syscall(long number, ...);
 
 // tchar from RFC 9110 §5.6.2: the characters allowed in a header name.
 private bool isTokenChar(char c) @safe @nogc nothrow pure
@@ -59,6 +56,14 @@ private bool isTokenChar(char c) @safe @nogc nothrow pure
       default:
          return false;
    }
+}
+
+// Strips spaces and tabs, without decoding the text.
+private char[] stripBlanks(char[] s) @safe @nogc nothrow pure
+{
+   while(s.length > 0 && (s[0] == ' ' || s[0] == '\t')) s = s[1..$];
+   while(s.length > 0 && (s[$-1] == ' ' || s[$-1] == '\t')) s = s[0..$-1];
+   return s;
 }
 
 /*
@@ -241,7 +246,7 @@ package class Communicator
             // TLS was shut down by reset(), while the socket was still open.
             if (tlsStream !is null)
             {
-               tlsStream.releaseContext();
+               tlsStream.release();
                tlsStream = null;
             }
 
@@ -284,8 +289,6 @@ package class Communicator
          if (next !is null) next.prev = this;
          alives = this;
 
-         s.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, 1);
-         s.blocking = false;
          this.clientSkt = s;
          this.clientSktHandle = s.handle;
 
@@ -318,7 +321,7 @@ package class Communicator
    +/
    void sendServerError()
    {
-      if (clientSkt is null || responseSent > 0) return;
+      if (clientSkt is null || responseLength > 0) return;
 
       sktSend("HTTP/1.0 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
    }
@@ -347,7 +350,7 @@ package class Communicator
       {
          if (tlsStream !is null)
          {
-            tlsStream.releaseContext();
+            tlsStream.release();
             tlsStream = null;
          }
 
@@ -380,6 +383,12 @@ package class Communicator
       // Nothing of the old connection's output survives the reset.
       sendBuffer.clear();
       bufferSent = 0;
+
+      version(serverino_enable_https)
+      {
+         pumpToClient.clear();
+         pumpToWorker.clear();
+      }
 
       // Clear requests queue
       while(requestToProcess !is null)
@@ -518,6 +527,12 @@ package class Communicator
     {
       version(serverino_enable_https)
       {
+         if (status == State.WEBSOCKET)
+         {
+            pumpWebSocket();
+            return;
+         }
+
          if (status == State.HANDSHAKING)
          {
             auto ret = tlsStream.handshake();
@@ -525,9 +540,8 @@ package class Communicator
             else if (ret == TlsWantRead || ret == TlsWantWrite) return;
             else
             {
-            reset();
-            error("RESET");
-            return;
+               reset();
+               return;
             }
          }
       }
@@ -567,6 +581,7 @@ package class Communicator
             else
             {
                auto notsent = sendBuffer.length() - sent;
+               lastSend = now;
 
                if (notsent > 0)
                {
@@ -608,6 +623,7 @@ package class Communicator
          {
             bufferSent += sent;
             responseSent += sent;
+            lastSend = now;
 
             if(bufferSent == sendBuffer.length)
             {
@@ -699,6 +715,7 @@ package class Communicator
       sendBuffer.append(headers);
 
       hasBuffer = true;
+      lastSend = now;
 
       static if(serverino.common.Backend == BackendType.EPOLL)
          Daemon.epollEditSocket(clientSktHandle, EPOLLIN | EPOLLOUT, cast(void*) this);
@@ -718,6 +735,7 @@ package class Communicator
       sendBuffer.append(data);
 
       hasBuffer = true;
+      lastSend = now;
 
       static if(serverino.common.Backend == BackendType.EPOLL)
          Daemon.epollEditSocket(clientSktHandle, EPOLLIN | EPOLLOUT, cast(void*) this);
@@ -791,6 +809,128 @@ package class Communicator
       }
    }
 
+   version(serverino_enable_https)
+   {
+      // Events wanted on a socket
+      struct Interest
+      {
+         bool read  = false;
+         bool write = false;
+      }
+
+      // The websocket process is ready: from now on we only move bytes between it and the client.
+      void startWebSocketPump(Socket proxy)
+      {
+         proxySkt = proxy;
+         proxySktHandle = proxy.handle;
+         proxySkt.blocking = false;
+
+         status = State.WEBSOCKET;
+
+         clientInterest = Interest(true, false);
+         proxyInterest = Interest.init;
+         setInterest(proxySktHandle, proxyInterest, Interest(true, false));
+      }
+
+      /+ Client (TLS) <-> websocket process (plain). Both sockets are non-blocking and can take
+       + only a part of the data: the rest is kept aside, and until it's sent nothing more is
+       + read from the other side.
+      +/
+      private void pumpWebSocket()
+      {
+         ubyte[DEFAULT_BUFFER_SIZE] buffer = void;
+
+         // Bounded: a busy websocket must not keep the event loop for itself.
+         foreach(_; 0..16)
+         {
+            bool moved = false;
+
+            // Client -> websocket process
+            if (pumpToWorker.length == 0)
+            {
+               immutable received = tlsStream.read(buffer);
+
+               if (received > 0) { pumpToWorker.append(buffer[0..received]); moved = true; }
+               else if (received == 0 || !tlsStream.wouldBlock) { reset(); return; }
+            }
+
+            if (pumpToWorker.length > 0)
+            {
+               immutable sent = proxySkt.send(pumpToWorker.array);
+
+               if (sent > 0) { consume(pumpToWorker, sent); moved = true; }
+               else if (!wouldHaveBlocked) { reset(); return; }
+            }
+
+            // Websocket process -> client
+            if (pumpToClient.length == 0)
+            {
+               immutable received = proxySkt.receive(buffer);
+
+               if (received > 0) { pumpToClient.append(buffer[0..received]); moved = true; }
+               else if (received == 0 || !wouldHaveBlocked) { reset(); return; }
+            }
+
+            if (pumpToClient.length > 0)
+            {
+               immutable sent = tlsStream.write(pumpToClient.array);
+
+               if (sent > 0) { consume(pumpToClient, sent); moved = true; }
+               else if (!tlsStream.wouldBlock) { reset(); return; }
+            }
+
+            if (!moved) break;
+         }
+
+         setInterest(clientSktHandle, clientInterest, Interest(pumpToWorker.length == 0, pumpToClient.length > 0));
+         setInterest(proxySktHandle, proxyInterest, Interest(pumpToClient.length == 0, pumpToWorker.length > 0));
+      }
+
+      private static void consume(ref DataBuffer!ubyte buffer, size_t sent)
+      {
+         import core.stdc.string : memmove;
+
+         immutable left = buffer.length - sent;
+         if (left > 0) memmove(buffer.array.ptr, buffer.array.ptr + sent, left);
+         buffer.length = left;
+      }
+
+      // The select backend reads the interests by itself, on every turn.
+      private void setInterest(socket_t s, ref Interest current, Interest wanted)
+      {
+         if (current == wanted) return;
+
+         static if (serverino.common.Backend == BackendType.EPOLL)
+         {
+            immutable events = (wanted.read ? EPOLLIN : 0) | (wanted.write ? EPOLLOUT : 0);
+
+            // With no events epoll would still report a hangup, again and again: take it out.
+            if (events == 0) Daemon.epollRemoveSocket(s);
+            else if (current == Interest.init) Daemon.epollAddSocket(s, events, cast(void*) this);
+            else Daemon.epollEditSocket(s, events, cast(void*) this);
+         }
+         else static if (serverino.common.Backend == BackendType.KQUEUE)
+         {
+            if (current.read != wanted.read)
+               Daemon.addKqueueChange(s, EVFILT_READ, wanted.read ? (EV_ADD | EV_ENABLE) : EV_DELETE, cast(void*) this);
+
+            if (current.write != wanted.write)
+               Daemon.addKqueueChange(s, EVFILT_WRITE, wanted.write ? (EV_ADD | EV_ENABLE) : EV_DELETE, cast(void*) this);
+         }
+
+         current = wanted;
+      }
+   }
+
+   private void discardInput()
+   {
+      ubyte[DEFAULT_BUFFER_SIZE] buffer = void;
+      immutable received = sktReceive(buffer);
+
+      if (received > 0 || (received < 0 && (sktInterrupted || sktWouldBlock))) return;
+      reset();
+   }
+
    // Read the data from the client socket and parse the incoming data
    void onReadAvailable()
    {
@@ -816,46 +956,19 @@ package class Communicator
             }
          }
 
-         if (status == State.WEBSOCKET && tlsStream !is null)
+         if (status == State.WEBSOCKET)
          {
-            ubyte[DEFAULT_BUFFER_SIZE] bufferPump = void;
-            bool againPump = true;
-
-            while(againPump)
-            {
-               againPump = false;
-
-               // Read from client (TLS) -> Write to worker (Plain)
-               // Nothing to read is the normal case here: only a real error (or a
-               // clean shutdown) must tear the connection down.
-               auto readClient = tlsStream.read(bufferPump);
-               if (readClient > 0)
-               {
-                  proxySkt.send(bufferPump[0..readClient]);
-                  againPump = true;
-               }
-               else if (readClient == 0 || (readClient < 0 && !tlsStream.wouldBlock))
-               {
-                  reset();
-                  return;
-               }
-
-               // Read from worker (Plain) -> Write to client (TLS)
-               auto readWorker = proxySkt.receive(bufferPump);
-               if (readWorker > 0)
-               {
-                  tlsStream.write(bufferPump[0..readWorker]);
-                  againPump = true;
-               }
-               else if (readWorker == 0 || (readWorker < 0 && !wouldHaveBlocked))
-               {
-                  reset();
-                  return;
-               }
-            }
-
+            pumpWebSocket();
             return;
          }
+      }
+
+      // The last request of this connection has been read (connection: close): whatever comes
+      // next is ignored, we only want to know if the client leaves.
+      if (status == State.READY)
+      {
+         discardInput();
+         return;
       }
 
       // Create a new request if the current one is completed
@@ -1025,9 +1138,9 @@ package class Communicator
                      }
 
                      // Headers keys are case insensitive, so we lowercase them
-                     // We strip the leading and trailing spaces from both key and value
-                     char[] key = cast(char[])row[0..headerColon].strip!(x =>x==' ' || x=='\t');
-                     char[] value = cast(char[])row[headerColon+1..$].strip!(x =>x==' '|| x=='\t');
+                     // Only the value is stripped: spaces around the name are not allowed (RFC 9112 §5.1)
+                     char[] key = row[0..headerColon];
+                     char[] value = row[headerColon+1..$].stripBlanks;
 
                      // Fast way to lowercase the key. Header names must be tokens (RFC 9110 §5.6.2).
                      foreach(ref k; key)
@@ -1041,14 +1154,23 @@ package class Communicator
                         k |= 32;
                      }
 
-                     // Values: visible ASCII, space and tab only. No CR, LF, NUL or other controls.
+                     // Values: no CR, LF, NUL or other controls. Outside ASCII, valid UTF-8 only.
+                     bool isAscii = true;
                      foreach(ref k; value)
                      {
-                        if (k >= 0x7F || (k < 0x20 && k != '\t'))
+                        if (k == 0x7F || (k < 0x20 && k != '\t'))
                         {
                            request.isValid = false;
                            break;
                         }
+                        else if (k >= 0x80) isAscii = false;
+                     }
+
+                     if (!isAscii)
+                     {
+                        import std.utf : validate;
+                        try validate(value);
+                        catch (Exception e) request.isValid = false;
                      }
 
                      if (key.length == 0 || !request.isValid)
@@ -1288,6 +1410,8 @@ package class Communicator
 
    }
 
+   bool isWaiting() { return execWaitingListFront is this || prevWaiting !is null; }
+
    pragma(inline, true)
    static void pushToWaitingList(Communicator c)
    {
@@ -1394,7 +1518,6 @@ package class Communicator
 
    size_t            responseSent;
    size_t            responseLength;
-   size_t            id;
 
    Socket            clientSkt;
    socket_t          clientSktHandle = socket_t.max;  // For KQUEUE and EPOLL, we need to keep the socket handle
@@ -1405,6 +1528,7 @@ package class Communicator
 
    CoarseTime        lastRecv    = CoarseTime.zero;
    CoarseTime        lastRequest = CoarseTime.zero;
+   CoarseTime        lastSend    = CoarseTime.zero;   // Last progress of a buffered response
 
    // TLS support
    version(serverino_enable_https)
@@ -1412,6 +1536,11 @@ package class Communicator
       TlsStream         tlsStream = null;
       Socket            proxySkt = null;    // Internal socket for worker proxying (HTTPS)
       socket_t          proxySktHandle = socket_t.max;
+
+      DataBuffer!ubyte  pumpToClient;       // Read from the websocket process, not sent yet
+      DataBuffer!ubyte  pumpToWorker;       // Read from the client, not sent yet
+      Interest          clientInterest;     // What we asked the event loop for, once it's a websocket
+      Interest          proxyInterest;
    }
 
    Communicator      next = null;

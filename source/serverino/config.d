@@ -542,12 +542,13 @@ package class Listener
    {
       import serverino.communicator : Communicator;
       import serverino.daemon : now;
-      import std.socket : SocketAcceptException;
+      import std.socket : SocketAcceptException, SocketException, SocketOption, SocketOptionLevel;
 
       Socket client;
 
       try client = socket.accept();
       catch (SocketAcceptException e) { onAcceptFailed(e.errorCode); return; }
+      catch (SocketException e) { return; } // Nothing to serve
 
       // Keep some fds for the workers: refuse the connection if we are too close to the limit
       if (fdThreshold > 0 && cast(size_t) client.handle >= fdThreshold)
@@ -557,6 +558,13 @@ package class Listener
          pause();
          return;
       }
+
+      try
+      {
+         client.setOption(SocketOptionLevel.TCP, SocketOption.TCP_NODELAY, 1);
+         client.blocking = false;
+      }
+      catch (SocketException e) { client.close(); return; }
 
       // We have an incoming connection to handle
       Communicator communicator;

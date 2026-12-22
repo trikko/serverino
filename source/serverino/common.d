@@ -693,7 +693,7 @@ ptrdiff_t indexOfSeparator(const char[] s) @nogc nothrow pure
 
 		if (fourth == '\n')
 		{
-			// Controlla se la sequenza è "\r\n\r\n"
+			// Is it "\r\n\r\n"?
 			if (s[index] == '\r' && s[index + 1] == '\n' && s[index + 2] == '\r')
 				return index;
 			index++;
@@ -902,6 +902,32 @@ package string uploadDir()
 
 	if (inherited.length) return uploadDirPath = inherited;
 	return createUploadDir();
+}
+
+// Create the upload directory again if it's gone (e.g. a periodic cleanup of /tmp). Its name is not a
+// secret anymore: if someone else has created it in the meantime, don't use it.
+package bool restoreUploadDir()
+{
+	version(Posix)
+	{
+		import core.sys.posix.sys.stat : mkdir, lstat, stat_t, S_ISDIR;
+		import core.sys.posix.unistd : geteuid;
+		import std.conv : octal;
+		import std.string : toStringz;
+
+		auto path = uploadDir().toStringz;
+		if (mkdir(path, octal!700) == 0) return true;
+
+		// Another worker could have been faster
+		stat_t st;
+		return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & octal!77) == 0;
+	}
+	else
+	{
+		import std.file : mkdirRecurse;
+		try { mkdirRecurse(uploadDir()); return true; }
+		catch (Exception e) { return false; }
+	}
 }
 
 shared static ~this()

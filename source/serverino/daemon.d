@@ -39,7 +39,7 @@ import std.process : ProcessPipes;
 import std.format : format;
 import std.socket : Socket, SocketSet, SocketType, AddressFamily, SocketShutdown, TcpSocket, SocketOption, SocketOptionLevel, SocketException, socket_t, socketPair;
 import std.algorithm : filter;
-import std.datetime : SysTime, Clock, seconds;
+import std.datetime : SysTime, Clock, seconds, minutes;
 
 import core.thread : ThreadBase, Thread, ThreadGroup;
 
@@ -66,7 +66,7 @@ package class WorkerInfo
    override string toString()
    {
       string s;
-      s ~= "PID: " ~ pi.id.to!string ~ "\n";
+      s ~= "PID: " ~ (pi is null ? "-" : pi.id.to!string) ~ "\n";
       s ~= "STATE: " ~ status.to!string ~ "\n";
       s ~= "STATUS CHANGED AT: " ~ statusChangedAt.to!string ~ "\n";
       s ~= "RELOAD REQUESTED: " ~ reloadRequested.to!string ~ "\n";
@@ -84,8 +84,9 @@ package class WorkerInfo
       statusChangedAt = now;
    }
 
-   // Initialize the worker.
-   void reinit(Type workerType)
+   // Start the process of the worker. If it fails, the worker stays STOPPED and the daemon goes on: the
+   // executable can be missing or incomplete for a while (e.g. during a deploy).
+   bool reinit(Type workerType)
    {
       assert(status == State.STOPPED);
 
@@ -93,12 +94,34 @@ package class WorkerInfo
 
       // Set default status.
       clear();
+      reloadRequested = false;
 
+      try startProcess();
+      catch (Exception e)
+      {
+         clear();
+         startFailed = true;
+         startRetryAt = CoarseTime.currTime + 1.seconds;
+         error("Can't start a worker: ", e.msg);
+         return false;
+      }
+
+      startFailed = false;
+      setStatus(WorkerInfo.State.IDLING);
+      return true;
+   }
+
+   // After a failure, wait a bit before trying again
+   static bool canStart() { return !startFailed || now >= startRetryAt; }
+
+   private void startProcess()
+   {
       import std.process : pipeProcess, Redirect, Config;
       import std.uuid : randomUUID;
 
       // Create a new socket and bind it to a random address.
       Socket s = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+      scope(exit) s.close();
 
       auto uuid = "serverino-" ~ randomUUID().toString()[$-12..$] ~ ".sock";
 
@@ -107,8 +130,17 @@ package class WorkerInfo
       else
       {
          import std.path : buildPath;
-         import std.file : tempDir;
+         import std.file : tempDir, remove;
          auto socketAddress = new UnixAddress(buildPath(tempDir, uuid));
+
+         // Outside Linux the address is a real file: it's not needed once the worker is connected.
+         void removeSocketFile()
+         {
+            try remove(buildPath(tempDir, uuid));
+            catch (Exception e) { }
+         }
+
+         scope(exit) removeSocketFile();
       }
 
       s.bind(socketAddress);
@@ -119,7 +151,6 @@ package class WorkerInfo
       env["SERVERINO_SOCKET"] = uuid;
       env["SERVERINO_DYNAMIC_WORKER"] = isDynamic?"1":"0";
 
-      reloadRequested = false;
       import std.range : repeat;
       import std.array : array;
 
@@ -127,23 +158,12 @@ package class WorkerInfo
       else const pname = exePath;
 
       auto pipes = pipeProcess(pname, Redirect.stdin, env, Config.detached);
+      this.pi = new ProcessInfo(pipes.pid.processID);
+
+      waitConnection(s);
 
       Socket accepted = s.accept();
-      s.close();
-
-      // Outside Linux the address is a real file: it's not needed once the worker is connected.
-      version(linux) { }
-      else
-      {
-         import std.file : remove, tempDir;
-         import std.path : buildPath;
-         try remove(buildPath(tempDir, uuid));
-         catch (Exception e) { }
-      }
-
-      this.pi = new ProcessInfo(pipes.pid.processID);
-      this.unixSocket = accepted;
-      this.unixSocketHandle = accepted.handle;
+      scope(failure) accepted.close();
 
       accepted.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDBUF, SOCKET_BUFFER_SIZE);
       accepted.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVBUF, SOCKET_BUFFER_SIZE);
@@ -151,17 +171,46 @@ package class WorkerInfo
       version(Windows) { }
       else accepted.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVLOWAT, 1);
 
-
       // Wait for the worker to wake up.
       ubyte[1] data;
       accepted.receive(data);
+
+      this.unixSocket = accepted;
+      this.unixSocketHandle = accepted.handle;
 
       static if (serverino.common.Backend == BackendType.EPOLL)
          Daemon.epollAddSocket(unixSocketHandle, EPOLLIN, cast(void*) this);
       else static if (serverino.common.Backend == BackendType.KQUEUE)
          Daemon.addKqueueChange(unixSocketHandle, EVFILT_READ, EV_ADD | EV_ENABLE, cast(void*) this);
+   }
 
-      setStatus(WorkerInfo.State.IDLING);
+   // Wait for the worker to connect. Throws if it exits before doing it, or if it takes too long.
+   private void waitConnection(Socket s)
+   {
+      import std.datetime : msecs;
+
+      immutable deadline = CoarseTime.currTime + START_TIMEOUT;
+
+      while (true)
+      {
+         immutable terminated = pi.isTerminated; // Before looking at the socket: it could connect and then exit
+
+         version(Posix)
+         {
+            import core.sys.posix.poll : poll, pollfd, POLLIN;
+            auto p = pollfd(s.handle, POLLIN);
+            if (poll(&p, 1, terminated ? 0 : 50) > 0) return;
+         }
+         else
+         {
+            auto set = new SocketSet();
+            set.add(s);
+            if (Socket.select(set, null, null, terminated ? 0.msecs : 50.msecs) > 0) return;
+         }
+
+         if (terminated) throw new Exception("the process exited before connecting to the daemon");
+         if (CoarseTime.currTime > deadline) throw new Exception("the process didn't connect to the daemon in time");
+      }
    }
 
    // NOTE: no destructor here, on purpose.
@@ -178,7 +227,9 @@ package class WorkerInfo
    {
       assert(status == State.STOPPED);
 
+      // Then forget it: the pid of a worker that has gone can be given to another process.
       if (this.pi) this.pi.kill();
+      this.pi = null;
 
       if (this.unixSocket)
       {
@@ -278,6 +329,14 @@ package class WorkerInfo
 
          if (communicator.responseLength == 0) deliver(communicator, buffer[0..bytes]);
          else communicator.write(cast(char[])buffer[0..bytes]);
+
+         // The whole response is here: the worker is free, even if the client is slow to read it.
+         // (null if the communicator has already let it go)
+         if (communicator !is null && responseCompleted)
+         {
+            communicator = null;
+            setStatus(WorkerInfo.State.IDLING);
+         }
       }
       else
       {
@@ -530,18 +589,8 @@ package class WorkerInfo
                if (communicator.tlsStream !is null)
                {
                   auto pair = socketPair();
-                  communicator.proxySkt = pair[0];
-                  communicator.proxySktHandle = pair[0].handle;
-                  communicator.proxySkt.blocking = false;
                   toSend = pair[1].release();
-
-                  communicator.status = Communicator.State.WEBSOCKET;
-
-                  static if (serverino.common.Backend == BackendType.EPOLL)
-                     Daemon.epollAddSocket(communicator.proxySktHandle, EPOLLIN, cast(void*) communicator);
-                  else static if (serverino.common.Backend == BackendType.KQUEUE)
-                     Daemon.addKqueueChange(communicator.proxySktHandle, EVFILT_READ, EV_ADD | EV_ENABLE, cast(void*) communicator);
-
+                  communicator.startWebSocketPump(pair[0]);
                }
                else
                {
@@ -655,7 +704,6 @@ package class WorkerInfo
 
 package:
 
-   Socket                  listener;
    ProcessInfo             pi;
 
    CoarseTime              statusChangedAt;
@@ -691,6 +739,10 @@ package:
 
    bool                    reloadRequested   = false;
    bool                    isDynamic         = false;
+
+   enum START_TIMEOUT = 5.seconds;
+   static bool             startFailed       = false; // The last attempt to start a worker has failed
+   static CoarseTime       startRetryAt;
 
    static WorkerInfo[]     instances;
    shared static string    exePath;
@@ -894,7 +946,11 @@ package:
       isDaemonRunning = true;
       insideEventLoop = true;
       scope(exit) insideEventLoop = false;
-      immutable argsBkp = Base64.encode(Runtime.args.join("\0").representation);
+
+      // A child daemon is started without the original arguments: it gets them from the main one.
+      immutable string argsBkp = environment.get("SERVERINO_DAEMON_CHILD") == "1"
+         ? environment.get("SERVERINO_ARGS")
+         : Base64.encode(Runtime.args.join("\0").representation).idup;
 
       environment["SERVERINO_COMPONENT"] = "D";
 
@@ -988,7 +1044,8 @@ package:
                Thread.sleep(1.seconds);
 
                SysTime _, check;
-               WorkerInfo.exePath.getTimes(_, check);
+               try WorkerInfo.exePath.getTimes(_, check);
+               catch (Exception e) continue; // Being replaced: look again later
 
                if (creation != check)
                {
@@ -1031,6 +1088,7 @@ package:
             auto env = environment.toAA.dup;
             env["SERVERINO_DAEMON_CHILD"] = "1";
             env["SERVERINO_DAEMON_INDEX"] = idx.to!string;
+            env["SERVERINO_ARGS"] = argsBkp;
 
             version(Posix) const pname = [WorkerInfo.exePath, cast(char[])(' '.repeat(30).array)];
             else const pname = WorkerInfo.exePath;
@@ -1325,6 +1383,18 @@ package:
             // Fill socketSet with communicators, waiting for updates.
             for(auto communicator = Communicator.alives; communicator !is null; communicator = communicator.next )
             {
+               version(serverino_enable_https)
+               {
+                  if (communicator.status == Communicator.State.WEBSOCKET)
+                  {
+                     if (communicator.clientInterest.read)  ssRead.add(communicator.clientSkt);
+                     if (communicator.clientInterest.write) ssWrite.add(communicator.clientSkt);
+                     if (communicator.proxyInterest.read)   ssRead.add(communicator.proxySkt);
+                     if (communicator.proxyInterest.write)  ssWrite.add(communicator.proxySkt);
+                     continue;
+                  }
+               }
+
                if (communicator.worker is null)
                   ssRead.add(communicator.clientSkt);
 
@@ -1497,7 +1567,24 @@ package:
                      if (communicator.lastRecv != CoarseTime.zero && now - communicator.lastRecv > config.maxHttpWaiting)
                         communicator.closeOnTimeout();
                   }
+
+                  // The client doesn't read its response.
+                  else if (communicator.hasBuffer && now - communicator.lastSend > SEND_TIMEOUT)
+                     communicator.reset();
+
+                  // No worker can be started: don't leave the client waiting forever.
+                  else if (WorkerInfo.startFailed && communicator.isWaiting && now - communicator.lastRecv > config.maxHttpWaiting)
+                  {
+                     communicator.sendServerError();
+                     communicator.reset();
+                  }
                }
+
+               // Static workers that could not be started
+               if (WorkerInfo.startFailed && !suspended && !exitRequested)
+                  foreach(i, worker; WorkerInfo.instances)
+                     if (i < config.minWorkers && worker.status == WorkerInfo.State.STOPPED && WorkerInfo.canStart)
+                        worker.reinit(WorkerInfo.Type.STATIC);
 
             }
 
@@ -1538,7 +1625,8 @@ package:
             if (isMainThread && mainThread !is null && !mainThread.isRunning)
                exitRequested = true;
 
-            continue;
+            // Someone could still be waiting for a worker that could not be started
+            if (Communicator.execWaitingListFront is null) continue;
          }
          // ------------------------
          // Select version main loop
@@ -1568,8 +1656,21 @@ package:
                if(communicator.clientSkt is null)
                   continue;
 
-               immutable isWriteSet = ssWrite.isSet(communicator.clientSkt);
+               version(serverino_enable_https)
+               {
+                  if (communicator.status == Communicator.State.WEBSOCKET)
+                  {
+                     immutable int ready = ssRead.isSet(communicator.clientSkt) + ssWrite.isSet(communicator.clientSkt)
+                        + ssRead.isSet(communicator.proxySkt) + ssWrite.isSet(communicator.proxySkt);
 
+                     updates -= ready;
+                     if (ready > 0) communicator.onReadAvailable();
+                     if (updates <= 0) break;
+                     continue;
+                  }
+               }
+
+               immutable isWriteSet = ssWrite.isSet(communicator.clientSkt);
 
                if (ssRead.isSet(communicator.clientSkt))
                {
@@ -1706,20 +1807,21 @@ package:
          }
 
          // Check if we have some dead workers to start and some waiting communicators.
-         if (Communicator.execWaitingListFront !is null)
+         if (Communicator.execWaitingListFront !is null && WorkerInfo.canStart)
          {
             auto deadWorkers = WorkerInfo.dead();
             while(!deadWorkers.empty && Communicator.execWaitingListFront !is null)
             {
-               auto communicator = Communicator.popFromWaitingList();
-
-               assert(communicator.requestToProcess !is null);
-
                // Starting a process takes a while: the requests already assigned must not wait for it
                if (config.workerBacklog > 0)
                   foreach(w; WorkerInfo.instances) w.flushOutgoing();
 
-               deadWorkers.front.reinit(WorkerInfo.Type.DYNAMIC);
+               if (!deadWorkers.front.reinit(WorkerInfo.Type.DYNAMIC)) break;
+
+               auto communicator = Communicator.popFromWaitingList();
+
+               assert(communicator.requestToProcess !is null);
+
                communicator.setWorker(deadWorkers.front);
                deadWorkers.popFront;
             }
@@ -2022,6 +2124,10 @@ void tryUninit(Modules...)()
       }}
    }
 }
+
+// A client that reads nothing of its response for this long is dropped. Generous: with a slow client
+// the socket buffer can take minutes to have some room again.
+private enum SEND_TIMEOUT = 5.minutes;
 
 // Time is cached to avoid calling CoarseTime.currTime too many times.
 package __gshared CoarseTime now;

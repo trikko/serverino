@@ -16,7 +16,8 @@ dub.selections*
 *.obj
 *.lst
 *.lib
-test-1/test-1
+tests/test-*/test-*
+examples/10_diet_ng_templates/serverino-diet-ng
 init-exec/serverino_init-exec
 
 # TLS private keys and certificates.
@@ -29,3 +30,4 @@ init-exec/serverino_init-exec
 
 # Example binaries
 examples/*/*_example
+benchmark/
