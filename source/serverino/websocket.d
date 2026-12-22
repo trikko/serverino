@@ -44,7 +44,7 @@ struct WebSocketWorker
    package:
    static:
 
-   void wake(Modules...)()
+   void wake(void function() onStart, void function(Request, WebSocket) handlers, void function() onStop)
    {
       import std.conv : to;
       import std.format : format;
@@ -210,8 +210,8 @@ struct WebSocketWorker
       inited = true;
 
       try {
-         tryInit!(Modules)();
-         callHandlers!Modules(r, proxy);
+         onStart();
+         handlers(r, proxy);
       }
        // Unhandled Exception escaped from user code
       catch (Exception e)
@@ -229,7 +229,7 @@ struct WebSocketWorker
          throw t;
       }
 
-      tryUninit!(Modules)();
+      onStop();
 
       // Send a close message to the client
       proxy.sendClose();
@@ -239,16 +239,9 @@ struct WebSocketWorker
 
    void callHandlers(modules...)(Request request, WebSocket socket)
    {
-      import std.algorithm : sort;
-      import std.array : array;
       import std.traits : getUDAs, ParameterStorageClass, ParameterStorageClassTuple, fullyQualifiedName, getSymbolsByUDA;
 
-      struct FunctionPriority
-      {
-         string   name;
-         long     priority;
-         string   mod;
-      }
+      import serverino.worker : FunctionPriority, sortByPriority;
 
       auto getTaggedHandlers()
       {
@@ -302,7 +295,7 @@ struct WebSocketWorker
             }
          }}
 
-         return fps.sort!((a,b) => a.priority > b.priority).array;
+         return sortByPriority(fps);
 
       }
 

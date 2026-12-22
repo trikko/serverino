@@ -875,7 +875,7 @@ static:
    }
 package:
 
-   void wake(Modules...)(DaemonConfigPtr config, WorkerConfigPtr workerConfig)
+   void wake(DaemonConfigPtr config, WorkerConfigPtr workerConfig, void function() onStart, void function() onStop)
    {
       import core.atomic : atomicFetchAdd, atomicFetchSub;
       import serverino.interfaces : Request;
@@ -1079,7 +1079,7 @@ package:
          }
       }
 
-      if (isMainThread) tryInit!Modules();
+      if (isMainThread) onStart();
 
       static if (serverino.common.Backend == BackendType.EPOLL) epoll = epoll_create1(0);
       else static if (serverino.common.Backend == BackendType.KQUEUE)
@@ -1836,7 +1836,7 @@ package:
       }
 
       // Call the onDaemonStop functions.
-      if (isMainThread) tryUninit!Modules();
+      if (isMainThread) onStop();
 
       // Delete the canary file.
       if (isMainThread) removeCanary();

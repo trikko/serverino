@@ -90,8 +90,9 @@ struct Worker
       channel.close();
    }
 
-   void wake(Modules...)()
+   void wake(WorkerHooks h)
    {
+      hooks = h;
 
       import std.conv : to;
       import std.format : format;
@@ -242,7 +243,7 @@ struct Worker
          fclose(nullSink);
       }
 
-      tryInit!Modules();
+      hooks.start();
 
       import std.string : chomp;
 
@@ -374,7 +375,7 @@ struct Worker
                else warning("Killing worker. [REASON: socket error]");
 
                // Exit the worker
-               tryUninit!Modules();
+               hooks.stop();
                channel.close();
                exit(0);
             }
@@ -399,7 +400,7 @@ struct Worker
             if (daemonProcess.isTerminated()) log("Killing worker. [REASON: daemon is not running]");
             else log("Killing worker. [REASON: socket closed?]");
 
-            tryUninit!Modules();
+            hooks.stop();
             channel.close();
             exit(0);
          }
@@ -408,7 +409,7 @@ struct Worker
 
          WorkerPayload wp = WorkerPayload
          (
-            parseHttpRequest!Modules(config, data.array, requestFlags, bodyLength),
+            parseHttpRequest(config, data.array, requestFlags, bodyLength),
             output._internal._sendBuffer.array.length + output._internal._headersBuffer.array.length
          );
 
@@ -419,7 +420,7 @@ struct Worker
 
    }
 
-   typeof(WorkerPayload.flags) parseHttpRequest(Modules...)(WorkerConfigPtr config, ubyte[] data, uint requestFlags, uint bodyLength)
+   typeof(WorkerPayload.flags) parseHttpRequest(WorkerConfigPtr config, ubyte[] data, uint requestFlags, uint bodyLength)
    {
 
       scope(exit) {
@@ -609,7 +610,7 @@ struct Worker
                request.header.read("connection").splitter(",").map!(x => x.strip.toLower).canFind("upgrade")
             )
             {
-               immutable accepted = acceptWebsocket!Modules(request);
+               immutable accepted = hooks.acceptWebsocket(request);
 
                // Check if user accepted the upgrade in the @onWebSocketUpgrade handler
                if (!accepted)
@@ -746,14 +747,14 @@ struct Worker
 
                   {
                      scope(exit) {
-                        resetRequestScopedVars!Modules();
+                        hooks.resetRequestScopedVars();
                         atomicStore(processedStartedAt, CoarseTime.zero);
                      }
 
-                     resetRequestScopedVars!Modules();
+                     hooks.resetRequestScopedVars();
                      atomicStore(processedStartedAt, CoarseTime.currTime);
 
-                     try { callHandlers!Modules(request, output); }
+                     try { hooks.callHandlers(request, output); }
                      catch (Exception e) { exception = e; }
 
                      switch(request._internal._method)
@@ -766,27 +767,7 @@ struct Worker
                      if (exception !is null)
                      {
                         // If an exception is thrown, we try to call the exception handler if any.
-                        bool handled = false;
-
-                        import std.meta : AliasSeq;
-                        import std.traits : moduleName, getSymbolsByUDA, isFunction, ReturnType, Parameters;
-                        alias allModules = AliasSeq!Modules;
-
-                        // Search for a function marked with @onWorkerException
-                        static foreach(m; allModules)
-                        {
-                           static foreach(f; getSymbolsByUDA!(m, onWorkerException))
-                           {
-                              static assert(isFunction!f, "`" ~ __traits(identifier, f) ~ "` is marked with @onWorkerException but it is not a function");
-                              static assert(is(ReturnType!f == bool), "`" ~ __traits(identifier, f) ~ "` is " ~ ReturnType!f.toString ~ " but should be `bool`");
-
-                              static if (is(Parameters!f == AliasSeq!(Request, Output, Exception))) handled = f(request, output, exception);
-                              else static assert(0, "`" ~ __traits(identifier, f) ~ "` is marked with @onWorkerException but it is not callable");
-
-                              static if (!__traits(compiles, hasExceptionHandler)) { enum hasExceptionHandler; }
-                              else static assert(0, "You can't mark more than one function with @onWorkerException");
-                           }
-                        }
+                        immutable handled = hooks.onException(request, output, exception);
 
                         // Rethrow if no handler found or handler returned false
                         if (!handled) throw exception;
@@ -890,16 +871,7 @@ struct Worker
 
    void callHandlers(modules...)(Request request, Output output)
    {
-      import std.algorithm : sort;
-      import std.array : array;
       import std.traits : getUDAs, ParameterStorageClass, ParameterStorageClassTuple, fullyQualifiedName, getSymbolsByUDA;
-
-      struct FunctionPriority
-      {
-         string   name;
-         long     priority;
-         string   mod;
-      }
 
       auto getUntaggedHandlers()
       {
@@ -954,7 +926,7 @@ struct Worker
             }
          }}
 
-         return fps.sort!((a,b) => a.priority > b.priority).array;
+         return sortByPriority(fps);
       }
 
       auto getTaggedHandlers()
@@ -1006,7 +978,7 @@ struct Worker
             }
          }}
 
-         return fps.sort!((a,b) => a.priority > b.priority).array;
+         return sortByPriority(fps);
 
       }
 
@@ -1166,6 +1138,7 @@ struct Worker
 
    __gshared:
 
+   WorkerHooks    hooks;
    ProcessInfo    daemonProcess;
 
    Request        request;
@@ -1272,3 +1245,63 @@ void resetRequestScopedVars(Modules...)()
    }
 }
 
+// An endpoint, as collected at compile time by callHandlers()
+package struct FunctionPriority
+{
+   string   name;
+   long     priority;
+   string   mod;
+}
+
+// Not a template: otherwise every app would compile its own sort
+package FunctionPriority[] sortByPriority(FunctionPriority[] fps)
+{
+   import std.algorithm : sort;
+   import std.array : array;
+   return fps.sort!((a,b) => a.priority > b.priority).array;
+}
+
+// The user's code, as seen by the worker: the only part that depends on the user's modules
+package struct WorkerHooks
+{
+   void function() start;
+   void function() stop;
+   void function() resetRequestScopedVars;
+   void function(Request, Output) callHandlers;
+   bool function(Request) acceptWebsocket;
+   bool function(Request, Output, Exception) onException;
+}
+
+package WorkerHooks workerHooks(Modules...)()
+{
+   return WorkerHooks(&tryInit!Modules, &tryUninit!Modules, &resetRequestScopedVars!Modules,
+      &Worker.callHandlers!Modules, &acceptWebsocket!Modules, &callExceptionHandler!Modules);
+}
+
+// Returns true if a function marked with @onWorkerException handled the exception
+bool callExceptionHandler(Modules...)(Request request, Output output, Exception exception)
+{
+   bool handled = false;
+
+   import std.meta : AliasSeq;
+   import std.traits : moduleName, getSymbolsByUDA, isFunction, ReturnType, Parameters;
+   alias allModules = AliasSeq!Modules;
+
+   // Search for a function marked with @onWorkerException
+   static foreach(m; allModules)
+   {
+      static foreach(f; getSymbolsByUDA!(m, onWorkerException))
+      {
+         static assert(isFunction!f, "`" ~ __traits(identifier, f) ~ "` is marked with @onWorkerException but it is not a function");
+         static assert(is(ReturnType!f == bool), "`" ~ __traits(identifier, f) ~ "` is " ~ ReturnType!f.toString ~ " but should be `bool`");
+
+         static if (is(Parameters!f == AliasSeq!(Request, Output, Exception))) handled = f(request, output, exception);
+         else static assert(0, "`" ~ __traits(identifier, f) ~ "` is marked with @onWorkerException but it is not callable");
+
+         static if (!__traits(compiles, hasExceptionHandler)) { enum hasExceptionHandler; }
+         else static assert(0, "You can't mark more than one function with @onWorkerException");
+      }
+   }
+
+   return handled;
+}

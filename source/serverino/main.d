@@ -214,6 +214,30 @@ template ServerinoLoop(Modules...)
 
 int wakeServerino(Modules...)(ref ServerinoConfig config)
 {
+   import serverino.worker : workerHooks;
+   import daemon = serverino.daemon;
+   import websocket = serverino.websocket;
+
+   return wakeServerino(config, ProcessHooks(
+      &daemon.tryInit!Modules, &daemon.tryUninit!Modules,
+      workerHooks!Modules,
+      &websocket.tryInit!Modules, &websocket.WebSocketWorker.callHandlers!Modules, &websocket.tryUninit!Modules));
+}
+
+package struct ProcessHooks
+{
+   import serverino.worker : WorkerHooks;
+
+   void function() daemonStart;
+   void function() daemonStop;
+   WorkerHooks worker;
+   void function() webSocketStart;
+   void function(Request, WebSocket) webSocketHandlers;
+   void function() webSocketStop;
+}
+
+package int wakeServerino(ref ServerinoConfig config, ProcessHooks hooks)
+{
    // If the return code is not 0 or forceExit is true, serverino will exit immediately.
    if (config.returnCode != 0 || config.forceExit)
    {
@@ -274,10 +298,10 @@ int wakeServerino(Modules...)(ref ServerinoConfig config)
    import std.process : environment;
 
 
-   if (ServerinoProcess.isWorker) Worker.wake!Modules();
+   if (ServerinoProcess.isWorker) Worker.wake(hooks.worker);
    else if (ServerinoProcess.isWebSocket)
    {
-      WebSocketWorker.wake!Modules();
+      WebSocketWorker.wake(hooks.webSocketStart, hooks.webSocketHandlers, hooks.webSocketStop);
 
       // Never return, as the workers do: with ServerinoBackground we are inside a
       // static constructor, and returning would run the user's main() in this process.
@@ -286,7 +310,7 @@ int wakeServerino(Modules...)(ref ServerinoConfig config)
    }
    else
    {
-      Daemon.wake!Modules(daemonConfig, workerConfig);
+      Daemon.wake(daemonConfig, workerConfig, hooks.daemonStart, hooks.daemonStop);
       if (Daemon.exitFailed) return 1;
    }
 
